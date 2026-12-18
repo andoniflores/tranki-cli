@@ -1,11 +1,11 @@
 # tranki-cli
 
-Local-first personal & household finance CLI built on the exact domain model and Banco Falabella statement parsers from **Tranki** — with zero Postgres, zero Docker, zero bank passwords, and exact peso-level (`CLP` integer) accounting.
+Local-first personal & household finance CLI built on the domain model from **Tranki** — with zero Postgres, zero Docker, zero bank login passwords, and exact peso-level (`CLP` integer) accounting.
 
 ## Why `tranki-cli`?
 
 - **Zero infrastructure**: Stores everything in a single local SQLite database (`~/.tranki/tranki.db`) via Node 22's built-in `node:sqlite`.
-- **Battle-tested Banco Falabella PDF ingestion**: Deterministic parsers for **Cuenta Corriente** (`ECBF_CC_*.pdf`) and **Tarjeta CMR** (`Estado de Cuenta CMR_*.pdf`), supporting password-protected PDFs (in-memory only, never stored), cardholder legends (`T`, `A1`), Chilean *cuotas* (`03/12`), Ley 20.956 10-peso rounding, and mandatory `opening + credits - debits === closing` reconciliation. Also supports CSV and manual entry.
+- **Bank statement PDF ingestion**: Banco Falabella Cuenta Corriente and Tarjeta CMR, Banco de Chile / Edwards Cuenta Corriente and national Visa in CLP, and Banco BICE Cuenta Corriente. Supports password-protected PDFs, installments and mandatory `opening + credits - debits === closing` reconciliation. Falabella CMR also supports cardholder legends and Ley 20.956 10-peso rounding. CSV and manual entry are available.
 - **No double-counting**: Automatically detects and links `InternalTransfer` pairs (e.g., paying Tarjeta CMR from Cuenta Corriente) and excludes them from expenses.
 - **Rule-first categorization**: User rules → built-in 100+ Chilean merchant catalog (`$0` token cost) → interactive triage (`tranki categorize`) → optional model-agnostic AI fallback (`--ai` with Gemini/OpenAI/Anthropic).
 - **Curate monthly budgets**: Maintain a `default` monthly budget template + per-month overrides, or run `tranki budget curate` to review your 3-month average and curate next month's budget inline.
@@ -37,7 +37,7 @@ tranki init
 
 ## Automatic Gmail Statement Sync (Zero Manual Downloads)
 
-Pull all historical and new Banco Falabella PDF statements directly from Gmail (including archived emails in `[Gmail]/All Mail` / `[Gmail]/Todos`) using **read-only IMAP** + a Google App Password:
+Pull historical and new supported PDF statements directly from Gmail (including archived emails in `[Gmail]/All Mail` / `[Gmail]/Todos`) using **read-only IMAP** and a Google App Password. The default query includes Falabella, Banco Edwards (`enviodigital@bancoedwards.cl`) and Banco BICE (`reply@bice.cl`) statement messages:
 
 1. Enable 2-Step Verification on your Google Account and generate a 16-character App Password at https://myaccount.google.com/apppasswords (IMAP is enabled automatically on Gmail — no Gmail settings change needed).
 2. Connect once (asks only for your Gmail address and App Password; pass `--advanced` for custom IMAP servers):
@@ -48,7 +48,7 @@ Pull all historical and new Banco Falabella PDF statements directly from Gmail (
    ```bash
    tranki sync --dry-run
    ```
-4. Download & auto-import all historical and new PDFs in one command (prompts once if PDFs are password-protected, or pass `--password-file`):
+4. Download and import the PDFs in one command. Tranki reuses passwords entered during the same sync. Use `--password-file` with one password per line to provide several up front.
    ```bash
    tranki sync
    # Or with a PDF password file / date filter / custom Gmail search:
@@ -66,6 +66,8 @@ Pull all historical and new Banco Falabella PDF statements directly from Gmail (
    ```
 
 ## Typical Monthly Workflow
+
+Keep the original `PDF*.pdf` filename when importing Banco BICE locally. Tranki uses its date to resolve the year of the printed movements and checks the daily balances. The imported period runs from the opening balance date through the last posted movement. For Banco de Chile / Edwards Visa, Tranki imports the national CLP section.
 
 1. **Import your statements** (single PDF, multiple PDFs, or a whole folder):
    ```bash

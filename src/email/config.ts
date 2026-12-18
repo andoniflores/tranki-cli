@@ -15,8 +15,13 @@ export const DEFAULT_GMAIL_PORT = 993;
 const LEGACY_BROAD_GMAIL_QUERY =
   'has:attachment filename:pdf (falabella OR cmr OR cartola OR "estado de cuenta") -in:trash -in:spam';
 
+const FALABELLA_GMAIL_CLAUSE =
+  'filename:"Estado de Cuenta CMR" OR filename:ECBF_CC OR ((from:bancofalabella OR from:cmrfalabella OR "banco falabella") ("estado de cuenta" OR cartola))';
+const LEGACY_FALABELLA_GMAIL_QUERY =
+  `has:attachment filename:pdf (${FALABELLA_GMAIL_CLAUSE}) -in:trash -in:spam`;
+
 export const DEFAULT_GMAIL_QUERY =
-  'has:attachment filename:pdf (filename:"Estado de Cuenta CMR" OR filename:ECBF_CC OR ((from:bancofalabella OR from:cmrfalabella OR "banco falabella") ("estado de cuenta" OR cartola))) -in:trash -in:spam';
+  `has:attachment filename:pdf (${FALABELLA_GMAIL_CLAUSE} OR (from:enviodigital@bancoedwards.cl (subject:"Cartola Cuenta Corriente" OR subject:"Estado de Cuenta Tarjeta de Crédito")) OR (from:reply@bice.cl subject:"Tu Cartola de Cuenta Corriente Banco BICE")) -in:trash -in:spam`;
 
 export interface EmailSyncConfig {
   host: string;
@@ -104,9 +109,12 @@ export function loadEmailConfig(
   const rawPass = env.TRANKI_EMAIL_PASS || storedPass;
   const pass = rawPass ? normalizeAppPassword(rawPass, host) : undefined;
   const mailbox = env.TRANKI_EMAIL_MAILBOX?.trim() || fileCfg.mailbox;
-  const rawQuery = env.TRANKI_EMAIL_QUERY?.trim() || fileCfg.query || DEFAULT_GMAIL_QUERY;
-  const query =
-    rawQuery === LEGACY_BROAD_GMAIL_QUERY ? DEFAULT_GMAIL_QUERY : rawQuery;
+  const storedQuery = fileCfg.query;
+  const query = env.TRANKI_EMAIL_QUERY?.trim() || (
+    !storedQuery || storedQuery === LEGACY_BROAD_GMAIL_QUERY || storedQuery === LEGACY_FALABELLA_GMAIL_QUERY
+      ? DEFAULT_GMAIL_QUERY
+      : storedQuery
+  );
   const statementsDir =
     env.TRANKI_STATEMENTS_DIR?.trim() ||
     fileCfg.statementsDir ||

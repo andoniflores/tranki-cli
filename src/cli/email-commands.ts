@@ -324,16 +324,7 @@ async function importSinglePdfBytes(
     }
 
     const stmt = verified.statement;
-    const account = input.accountOverride
-      ? (ctx.db.findAccountByIdOrName(input.accountOverride) ??
-        ctx.db.createAccount({
-          name: input.accountOverride,
-          bankCode: stmt.sourceId.startsWith("banco-falabella")
-            ? "banco-falabella"
-            : "other",
-          kind: stmt.sourceId.includes("cmr") ? "credit_card" : "checking",
-        }))
-      : ctx.db.getOrCreateAccountForSource(stmt.sourceId);
+    const account = ctx.db.getOrCreateAccountForSource(stmt.sourceId, input.accountOverride);
 
     let autoCategorized = 0;
     const imported = ctx.db.importParsedStatement({
@@ -502,10 +493,10 @@ export async function cmdEmailSync(
     console.log(
       renderBanner(
         `Tranki Email Sync · ${cfg.user}`,
-        `Read-only IMAP (${cfg.host}) · Filter: ${allPdfs ? "all PDFs" : filenameFilter ? `filename /${filenameFilter}/` : "Banco Falabella statements only"}${dryRun ? " · [DRY-RUN]" : ""}`,
+        `Read-only IMAP (${cfg.host}) · Filter: ${allPdfs ? "all PDFs" : filenameFilter ? `filename /${filenameFilter}/` : "supported bank statements"}${dryRun ? " · [DRY-RUN]" : ""}`,
       ),
     );
-    console.log(c.dim("Connecting & searching for Banco Falabella PDF statements..."));
+    console.log(c.dim("Connecting & searching for bank statement PDFs..."));
   }
 
   const client = new ImapStatementClient(cfg);
@@ -578,7 +569,7 @@ export async function cmdEmailSync(
 
       console.log(
         renderSection(
-          `Found ${rows.length} Banco Falabella statement PDF(s) across ${scan.discovered.length} email(s) in "${scan.mailbox}"${scan.filteredOutPdfCount > 0 ? ` (${scan.filteredOutPdfCount} non-statement PDF(s) filtered out)` : ""}`,
+          `Found ${rows.length} statement PDF(s) across ${scan.discovered.length} email(s) in "${scan.mailbox}"${scan.filteredOutPdfCount > 0 ? ` (${scan.filteredOutPdfCount} non-statement PDF(s) filtered out)` : ""}`,
         ),
       );
       if (rows.length === 0) {
@@ -746,7 +737,7 @@ export async function cmdEmailSync(
         skippedCount++;
         if (!ctx.json) {
           console.log(
-            c.dim(`· ${item.part.filename}: skipped (not a Banco Falabella CC/CMR statement)`),
+            c.dim(`· ${item.part.filename}: skipped (unsupported statement format)`),
           );
         }
       } else {

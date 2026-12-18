@@ -107,7 +107,7 @@ export function printHelp(locale: Locale): void {
 ${c.bold(isEs ? "COMANDOS PRINCIPALES" : "CORE COMMANDS")}
   ${c.cyan("tranki")} [status]               ${isEs ? "Resumen rápido del mes actual/más reciente" : "Quick snapshot dashboard for the latest month"}
   ${c.cyan("tranki init")}                   ${isEs ? "Configurar hogar, idioma (es/en) e ingreso mensual" : "Interactive setup (household name, locale, income)"}
-  ${c.cyan("tranki import")} <archivo|dir>   ${isEs ? "Importar PDF Banco Falabella (CC/CMR), texto o CSV" : "Import Banco Falabella PDF (CC/CMR), text, or CSV"}
+  ${c.cyan("tranki import")} <archivo|dir>   ${isEs ? "Importar cartolas PDF, texto o CSV" : "Import PDF statements, text, or CSV"}
   ${c.cyan("tranki email setup")}            ${isEs ? "Conectar Gmail vía IMAP (App Password, solo lectura)" : "Connect Gmail via read-only IMAP (App Password)"}
   ${c.cyan("tranki sync")} [opciones]        ${isEs ? "Descargar e importar TODAS las cartolas desde Gmail" : "Fetch & auto-import all PDF statements from Gmail"}
   ${c.cyan("tranki add")}                    ${isEs ? "Registrar gasto o ingreso manual (efectivo u otro banco)" : "Add a manual expense or income transaction"}
@@ -398,16 +398,7 @@ export async function cmdImport(ctx: CliContext, args: ParsedArgs): Promise<void
         continue;
       }
 
-      const account = accountFlag
-        ? (ctx.db.findAccountByIdOrName(accountFlag) ??
-          ctx.db.createAccount({
-            name: accountFlag,
-            bankCode: stmt.sourceId.startsWith("banco-falabella")
-              ? "banco-falabella"
-              : "other",
-            kind: stmt.sourceId.includes("cmr") ? "credit_card" : "checking",
-          }))
-        : ctx.db.getOrCreateAccountForSource(stmt.sourceId);
+      const account = ctx.db.getOrCreateAccountForSource(stmt.sourceId, accountFlag);
 
       const imported = ctx.db.importParsedStatement({
         accountId: account.id,
@@ -2131,7 +2122,7 @@ export function cmdReport(
     console.log(`\n${c.dim(t(ctx.locale, "noData"))}`);
     console.log(
       c.dim(
-        `Import a Banco Falabella statement with \`tranki import <file.pdf>\` or run \`tranki demo\` to preview.`,
+        `Import a bank statement with \`tranki import <file.pdf>\` or run \`tranki demo\` to preview.`,
       ),
     );
     return;

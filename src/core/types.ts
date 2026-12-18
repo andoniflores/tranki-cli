@@ -17,6 +17,9 @@ export type StatementSourceId =
   | "banco-falabella-cmr-text"
   | "banco-falabella-cc-pdf"
   | "banco-falabella-cmr-pdf"
+  | "banco-chile-cc-pdf"
+  | "banco-chile-visa-pdf"
+  | "banco-bice-cc-pdf"
   | "generic-csv"
   | "manual";
 

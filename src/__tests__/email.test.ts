@@ -144,7 +144,10 @@ describe("Email config & App Password helpers", () => {
     expect(() => decryptBytes(encBlob, { env })).toThrow();
   });
 
-  it("auto-upgrades legacy broad Gmail query to the focused Banco Falabella query", () => {
+  it.each([
+    'has:attachment filename:pdf (falabella OR cmr OR cartola OR "estado de cuenta") -in:trash -in:spam',
+    'has:attachment filename:pdf (filename:"Estado de Cuenta CMR" OR filename:ECBF_CC OR ((from:bancofalabella OR from:cmrfalabella OR "banco falabella") ("estado de cuenta" OR cartola))) -in:trash -in:spam',
+  ])("updates the previous default to the supported-bank query", (query) => {
     const dir = mkdtempSync(join(tmpdir(), "tranki-email-mig-"));
     const cfgPath = join(dir, "email-config.json");
     try {
@@ -155,8 +158,7 @@ describe("Email config & App Password helpers", () => {
           secure: true,
           user: "demo@example.com",
           pass: "aaaabbbbccccdddd",
-          query:
-            'has:attachment filename:pdf (falabella OR cmr OR cartola OR "estado de cuenta") -in:trash -in:spam',
+          query,
           statementsDir: join(dir, "statements"),
         },
         cfgPath,
@@ -315,6 +317,27 @@ describe("MIME PDF extraction & Gmail IMAP query builder", () => {
     expect(
       matchesAttachmentFilter(promoPart, { subject: "", sender: "" }, { allPdfs: true }),
     ).toBe(true);
+  });
+
+  it("accepts Banco Edwards checking and Visa attachments from the statement sender", () => {
+    const message = {
+      sender: "enviodigital@bancoedwards.cl",
+      subject: "Cartola Cuenta Corriente / Estado de Cuenta Tarjeta de Crédito",
+    };
+    const pdf = { partId: "2", size: 1000, contentType: "application/pdf" };
+    expect(matchesAttachmentFilter({ ...pdf, filename: "CartolaCuentaCorrienteNacionalMensual.pdf" }, message)).toBe(true);
+    expect(matchesAttachmentFilter({ ...pdf, filename: "EECCTarjetaVisa (1).pdf" }, message)).toBe(true);
+    expect(matchesAttachmentFilter({ ...pdf, filename: "Seguro.pdf" }, message)).toBe(false);
+    expect(matchesAttachmentFilter({ ...pdf, filename: "EECCTarjetaVisa.pdf" }, { ...message, subject: "Promociones" })).toBe(false);
+    expect(matchesAttachmentFilter({ ...pdf, filename: "EECCTarjetaVisa.pdf" }, { ...message, sender: "other@example.com" })).toBe(false);
+  });
+
+  it("requires the Banco BICE sender and account statement subject for timestamp-named PDFs", () => {
+    const pdf = { partId: "2", filename: "PDF202601031234567890_1.pdf", size: 1000, contentType: "application/pdf" };
+    const message = { sender: "reply@bice.cl", subject: "Tu Cartola de Cuenta Corriente Banco BICE" };
+    expect(matchesAttachmentFilter(pdf, message)).toBe(true);
+    expect(matchesAttachmentFilter(pdf, { ...message, sender: "reply@bice.cl.example.com" })).toBe(false);
+    expect(matchesAttachmentFilter(pdf, { ...message, subject: "Promociones BICE" })).toBe(false);
   });
 
   it("encrypts archived PDFs at rest without overwriting colliding filenames and decrypts transparently", () => {

@@ -1,16 +1,10 @@
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
 import type { Readable } from "node:stream";
 import { ImapFlow, type MessageStructureObject } from "imapflow";
 import { formatClp, parseClpAmount } from "../core/chilean.js";
 import type { ReceiptLineItem, TransactionRecord } from "../core/types.js";
 import { extractPdfDocument } from "../parsers/pdf.js";
 import type { EmailSyncConfig } from "./config.js";
-import {
-  extractPdfPartsFromBodyStructure,
-  sanitizeAttachmentFilename,
-  sha256Hex,
-} from "./imap.js";
+import { extractPdfPartsFromBodyStructure } from "./imap.js";
 
 export interface BroadMerchantProfile {
   key: string;
@@ -710,9 +704,9 @@ export class ImapReceiptFinder {
           dObj && !Number.isNaN(dObj.getTime()) ? dObj.toISOString().slice(0, 10) : null;
 
         const lines: string[] = [];
-        let savedPdfPath: string | null = null;
+        const savedPdfPath: string | null = null;
 
-        // 1. Extract text from attached boleta PDF if present
+        // 1. Extract text from attached boleta PDF strictly in-memory (never persisted unencrypted to disk)
         const pdfParts = extractPdfPartsFromBodyStructure(msg.bodyStructure);
         for (const part of pdfParts.slice(0, 2)) {
           try {
@@ -729,11 +723,6 @@ export class ImapReceiptFinder {
                 .map((l) => l.trim())
                 .filter((l) => l.length > 0),
             );
-            const receiptsDir = join(this.config.statementsDir, "receipts");
-            mkdirSync(receiptsDir, { recursive: true });
-            const outName = `${emailDate ?? tx.occurredOn}_${sha256Hex(bytes).slice(0, 6)}_${sanitizeAttachmentFilename(part.filename)}`;
-            savedPdfPath = join(receiptsDir, outName);
-            writeFileSync(savedPdfPath, bytes);
           } catch {
             // Fall back to email HTML/text body if PDF fails
           }

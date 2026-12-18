@@ -130,6 +130,16 @@ Pull all historical and new Banco Falabella PDF statements directly from Gmail (
    tranki export --month 2026-11 --format csv --out tx-2026-11.csv
    ```
 
+## Security & Privacy
+
+- **100% local-first**: No cloud backend, no telemetry, and no bank credentials. Everything stays on your machine under `~/.tranki/` (`0700` directory, `0600` files).
+- **Encrypted secrets & archives at rest (AES-256-GCM)**:
+  - Saved Gmail App Passwords are never written in plaintext — they are encrypted with AES-256-GCM (authenticated encryption) using either a `0600` local master key (`~/.tranki/.master.key` via HKDF-SHA256) or an optional passphrase (`TRANKI_MASTER_PASSWORD` via `scrypt`). You can also pass `--no-save-pass` during `tranki email setup` to avoid storing the App Password on disk altogether.
+  - Downloaded statement PDFs in `~/.tranki/statements/` are encrypted at rest (`.pdf.enc`, `0600`) and decrypted only in memory when needed.
+  - Gmail receipt/boleta PDFs are parsed strictly in memory and never saved unencrypted to disk.
+  - Bank PDF passwords are used in memory only and are never saved.
+- **Safe optional AI categorization**: When you explicitly pass `--ai`, API keys are sent only via HTTP headers (never in URLs) and only deduplicated merchant names (never balances, account numbers, or raw statements) are sent.
+
 ## Development & Tests
 
 ```bash

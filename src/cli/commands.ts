@@ -23,6 +23,7 @@ import {
   parseChileanDate,
   parseClpAmount,
 } from "../core/chilean.js";
+import { restrictFilePermissions } from "../core/crypto.js";
 import { detectInternalTransfers } from "../core/transfers.js";
 import type { AccountKind, Locale } from "../core/types.js";
 import {
@@ -2981,7 +2982,8 @@ export function cmdExport(ctx: CliContext, args: ParsedArgs): void {
   }
 
   const outPath = resolve(outFlag ?? defaultFilename);
-  writeFileSync(outPath, content, "utf8");
+  writeFileSync(outPath, content, { encoding: "utf8", mode: 0o600 });
+  restrictFilePermissions(outPath);
   if (ctx.json) {
     console.log(JSON.stringify({ exported: outPath, format, month }, null, 2));
   } else {

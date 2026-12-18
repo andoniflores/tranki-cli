@@ -1,6 +1,13 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import {
+  decryptSecret,
+  encryptSecret,
+  isEncryptedEnvelope,
+  writePrivateFile,
+  type EncryptedEnvelope,
+} from "../core/crypto.js";
 
 export const DEFAULT_GMAIL_HOST = "imap.gmail.com";
 export const DEFAULT_GMAIL_PORT = 993;
@@ -16,14 +23,28 @@ export interface EmailSyncConfig {
   port: number;
   secure: boolean;
   user: string;
-  /** Gmail App Password (or IMAP password). Optional if supplied via TRANKI_EMAIL_PASS. */
+  /** Gmail App Password (or IMAP password) in memory only; persisted encrypted as `passEncrypted`. */
   pass?: string;
   /** Preferred mailbox path (optional; auto-detects All Mail on Gmail if omitted). */
   mailbox?: string;
   /** Default Gmail raw search query (or substring filter for non-Gmail). */
   query: string;
-  /** Local folder where downloaded statement PDFs are archived. */
+  /** Local folder where downloaded statement PDFs are archived (encrypted at rest). */
   statementsDir: string;
+}
+
+interface StoredEmailSyncConfig {
+  host?: string;
+  port?: number;
+  secure?: boolean;
+  user?: string;
+  /** Legacy plaintext field (auto-migrated to `passEncrypted` on load). */
+  pass?: string;
+  /** AES-256-GCM encrypted password envelope. */
+  passEncrypted?: EncryptedEnvelope;
+  mailbox?: string;
+  query?: string;
+  statementsDir?: string;
 }
 
 export function resolveEmailConfigPath(): string {
@@ -53,10 +74,10 @@ export function loadEmailConfig(
   configPath: string = resolveEmailConfigPath(),
   env: Record<string, string | undefined> = process.env,
 ): EmailSyncConfig | undefined {
-  let fileCfg: Partial<EmailSyncConfig> = {};
+  let fileCfg: StoredEmailSyncConfig = {};
   if (existsSync(configPath)) {
     const raw = readFileSync(configPath, "utf8");
-    fileCfg = JSON.parse(raw) as Partial<EmailSyncConfig>;
+    fileCfg = JSON.parse(raw) as StoredEmailSyncConfig;
   }
 
   const host = env.TRANKI_EMAIL_HOST?.trim() || fileCfg.host || DEFAULT_GMAIL_HOST;
@@ -64,7 +85,23 @@ export function loadEmailConfig(
   const port = portRaw ? Number.parseInt(portRaw, 10) : (fileCfg.port ?? DEFAULT_GMAIL_PORT);
   const secure = fileCfg.secure ?? port === 993;
   const user = env.TRANKI_EMAIL_USER?.trim() || fileCfg.user || "";
-  const rawPass = env.TRANKI_EMAIL_PASS || fileCfg.pass;
+
+  let storedPass: string | undefined;
+  let needsPlaintextMigration = false;
+  if (isEncryptedEnvelope(fileCfg.passEncrypted)) {
+    // Only decrypt stored password if env doesn't override it
+    if (!env.TRANKI_EMAIL_PASS) {
+      storedPass = decryptSecret(fileCfg.passEncrypted, {
+        keyDir: dirname(configPath),
+        env,
+      });
+    }
+  } else if (typeof fileCfg.pass === "string" && fileCfg.pass.length > 0) {
+    storedPass = fileCfg.pass;
+    needsPlaintextMigration = true;
+  }
+
+  const rawPass = env.TRANKI_EMAIL_PASS || storedPass;
   const pass = rawPass ? normalizeAppPassword(rawPass, host) : undefined;
   const mailbox = env.TRANKI_EMAIL_MAILBOX?.trim() || fileCfg.mailbox;
   const rawQuery = env.TRANKI_EMAIL_QUERY?.trim() || fileCfg.query || DEFAULT_GMAIL_QUERY;
@@ -77,7 +114,7 @@ export function loadEmailConfig(
 
   if (!user) return undefined;
 
-  return {
+  const resolved: EmailSyncConfig = {
     host,
     port,
     secure,
@@ -87,28 +124,48 @@ export function loadEmailConfig(
     query,
     statementsDir,
   };
+
+  // Transparently migrate legacy plaintext password files to AES-256-GCM at rest
+  if (needsPlaintextMigration && storedPass && existsSync(configPath)) {
+    try {
+      saveEmailConfig(
+        {
+          ...resolved,
+          pass: normalizeAppPassword(storedPass, host),
+        },
+        configPath,
+        env,
+      );
+    } catch {
+      // Do not fail load if migration write is blocked (e.g. read-only mount)
+    }
+  }
+
+  return resolved;
 }
 
 export function saveEmailConfig(
   config: EmailSyncConfig,
   configPath: string = resolveEmailConfigPath(),
+  env: Record<string, string | undefined> = process.env,
 ): void {
-  mkdirSync(dirname(configPath), { recursive: true });
-  const normalized: EmailSyncConfig = {
-    ...config,
-    ...(config.pass
-      ? { pass: normalizeAppPassword(config.pass, config.host) }
+  const { pass, ...rest } = config;
+  const toStore: StoredEmailSyncConfig = {
+    ...rest,
+    ...(pass
+      ? {
+          passEncrypted: encryptSecret(
+            normalizeAppPassword(pass, config.host),
+            {
+              keyDir: dirname(configPath),
+              env,
+            },
+          ),
+        }
       : {}),
   };
-  writeFileSync(configPath, JSON.stringify(normalized, null, 2) + "\n", {
-    encoding: "utf8",
-    mode: 0o600,
-  });
-  try {
-    chmodSync(configPath, 0o600);
-  } catch {
-    // Ignore on filesystems that don't support POSIX chmod
-  }
+
+  writePrivateFile(configPath, JSON.stringify(toStore, null, 2) + "\n");
 }
 
 export function clearEmailConfig(

@@ -1,12 +1,20 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import type { Readable } from "node:stream";
 import {
   ImapFlow,
   type MessageStructureObject,
   type SearchObject,
 } from "imapflow";
+import {
+  decryptBytes,
+  encryptBytes,
+  ensurePrivateDir,
+  isEncryptedBlob,
+  resolveMasterKeyPath,
+  writePrivateFile,
+} from "../core/crypto.js";
 import type { EmailSyncConfig } from "./config.js";
 
 export interface PdfAttachmentPart {
@@ -272,8 +280,15 @@ export function sha256Hex(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
+function resolveArchiveKeyDir(statementsDir: string): string {
+  return basename(statementsDir).toLowerCase() === "statements"
+    ? dirname(statementsDir)
+    : statementsDir;
+}
+
 /**
- * Saves downloaded PDF bytes into `statementsDir` safely without overwriting different files.
+ * Encrypts and saves downloaded PDF bytes into `statementsDir` with `0600` permissions,
+ * safely without overwriting different files.
  */
 export function savePdfToArchive(
   statementsDir: string,
@@ -281,14 +296,19 @@ export function savePdfToArchive(
   emailDate: string | null,
   bytes: Uint8Array,
   sha256: string,
+  env: Record<string, string | undefined> = process.env,
 ): string {
-  mkdirSync(statementsDir, { recursive: true });
+  ensurePrivateDir(statementsDir);
   const safeName = sanitizeAttachmentFilename(filename);
   const datePrefix = emailDate ? `${emailDate}_` : "";
-  const candidate = join(statementsDir, `${datePrefix}${safeName}`);
+  const encrypted = encryptBytes(bytes, {
+    keyDir: resolveArchiveKeyDir(statementsDir),
+    env,
+  });
+  const candidate = join(statementsDir, `${datePrefix}${safeName}.enc`);
 
   if (!existsSync(candidate)) {
-    writeFileSync(candidate, bytes);
+    writePrivateFile(candidate, encrypted);
     return candidate;
   }
 
@@ -296,12 +316,36 @@ export function savePdfToArchive(
   const stem = safeName.replace(/\.pdf$/i, "");
   const uniquePath = join(
     statementsDir,
-    `${datePrefix}${stem}_${sha256.slice(0, 8)}.pdf`,
+    `${datePrefix}${stem}_${sha256.slice(0, 8)}.pdf.enc`,
   );
   if (!existsSync(uniquePath)) {
-    writeFileSync(uniquePath, bytes);
+    writePrivateFile(uniquePath, encrypted);
   }
   return uniquePath;
+}
+
+/**
+ * Reads an archived statement PDF, transparently decrypting AES-256-GCM `.enc` files
+ * while remaining backwards-compatible with legacy unencrypted `.pdf` archives.
+ */
+export function readArchivedPdf(
+  filePath: string,
+  env: Record<string, string | undefined> = process.env,
+): Uint8Array {
+  const raw = new Uint8Array(readFileSync(filePath));
+  if (!isEncryptedBlob(raw)) {
+    return raw;
+  }
+
+  const parentDir = dirname(filePath);
+  const candidateKeyDirs = [resolveArchiveKeyDir(parentDir), parentDir];
+  for (const keyDir of candidateKeyDirs) {
+    const keyPath = resolveMasterKeyPath({ keyDir, env });
+    if (env.TRANKI_MASTER_PASSWORD || existsSync(keyPath)) {
+      return decryptBytes(raw, { keyDir, env });
+    }
+  }
+  return decryptBytes(raw, { keyDir: resolveArchiveKeyDir(parentDir), env });
 }
 
 export interface EmailConnectionTestResult {

@@ -1,8 +1,15 @@
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { MessageStructureObject } from "imapflow";
 import { describe, expect, it } from "vitest";
+import {
+  decryptBytes,
+  decryptSecret,
+  encryptBytes,
+  encryptSecret,
+  isEncryptedBlob,
+} from "../core/crypto.js";
 import { TrankiDatabase } from "../db/database.js";
 import {
   DEFAULT_GMAIL_HOST,
@@ -16,6 +23,7 @@ import {
   loadEmailConfig,
   matchesAttachmentFilter,
   normalizeAppPassword,
+  readArchivedPdf,
   sanitizeAttachmentFilename,
   saveEmailConfig,
   savePdfToArchive,
@@ -32,7 +40,7 @@ describe("Email config & App Password helpers", () => {
     );
   });
 
-  it("saves, loads, overrides via env, and clears config safely with 0600 permissions", () => {
+  it("encrypts saved password at rest with AES-256-GCM (0600), supports env override, and clears safely", () => {
     const dir = mkdtempSync(join(tmpdir(), "tranki-email-test-"));
     const cfgPath = join(dir, "email-config.json");
     try {
@@ -47,10 +55,26 @@ describe("Email config & App Password helpers", () => {
           statementsDir: join(dir, "statements"),
         },
         cfgPath,
+        {},
       );
 
       const mode = statSync(cfgPath).mode & 0o777;
       expect(mode).toBe(0o600);
+
+      // Plaintext password must NEVER appear on disk
+      const rawDisk = readFileSync(cfgPath, "utf8");
+      expect(rawDisk).not.toContain("aaaabbbbccccdddd");
+      expect(rawDisk).not.toContain("aaaa bbbb");
+      const parsedDisk = JSON.parse(rawDisk) as Record<string, unknown>;
+      expect(parsedDisk.pass).toBeUndefined();
+      expect(parsedDisk.passEncrypted).toMatchObject({
+        v: 1,
+        alg: "aes-256-gcm",
+        kdf: "keyfile",
+      });
+
+      const keyMode = statSync(join(dir, ".master.key")).mode & 0o777;
+      expect(keyMode).toBe(0o600);
 
       const loaded = loadEmailConfig(cfgPath, {});
       expect(loaded?.user).toBe("demo@example.com");
@@ -66,6 +90,58 @@ describe("Email config & App Password helpers", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("auto-migrates legacy plaintext email-config.json to AES-256-GCM on load", () => {
+    const dir = mkdtempSync(join(tmpdir(), "tranki-email-legacy-"));
+    const cfgPath = join(dir, "email-config.json");
+    try {
+      writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          host: DEFAULT_GMAIL_HOST,
+          port: DEFAULT_GMAIL_PORT,
+          secure: true,
+          user: "demo@example.com",
+          pass: "legacysecret1234",
+          query: DEFAULT_GMAIL_QUERY,
+          statementsDir: join(dir, "statements"),
+        }),
+        "utf8",
+      );
+
+      const loaded = loadEmailConfig(cfgPath, {});
+      expect(loaded?.pass).toBe("legacysecret1234");
+
+      const migratedDisk = readFileSync(cfgPath, "utf8");
+      expect(migratedDisk).not.toContain("legacysecret1234");
+      expect(JSON.parse(migratedDisk).passEncrypted).toBeDefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports TRANKI_MASTER_PASSWORD (scrypt) encryption and rejects tampering/wrong passphrases", () => {
+    const env = { TRANKI_MASTER_PASSWORD: "correct-horse-battery-staple" };
+    const envWrong = { TRANKI_MASTER_PASSWORD: "wrong-passphrase" };
+
+    const envelope = encryptSecret("top-secret-app-pass", { env });
+    expect(envelope.kdf).toBe("scrypt");
+    expect(decryptSecret(envelope, { env })).toBe("top-secret-app-pass");
+    expect(() => decryptSecret(envelope, { env: {} })).toThrow(/TRANKI_MASTER_PASSWORD/);
+    expect(() => decryptSecret(envelope, { env: envWrong })).toThrow();
+
+    // Tampered ciphertext must fail authentication tag verification
+    const tampered = { ...envelope, ct: Buffer.from("tampered").toString("base64") };
+    expect(() => decryptSecret(tampered, { env })).toThrow();
+
+    // Binary blob round-trip + tamper check
+    const plainBytes = new Uint8Array([37, 80, 68, 70, 45, 49, 46, 55]);
+    const encBlob = encryptBytes(plainBytes, { env });
+    expect(isEncryptedBlob(encBlob)).toBe(true);
+    expect(decryptBytes(encBlob, { env })).toEqual(plainBytes);
+    encBlob[encBlob.length - 1] = (encBlob[encBlob.length - 1] ?? 0) ^ 0xff;
+    expect(() => decryptBytes(encBlob, { env })).toThrow();
   });
 
   it("auto-upgrades legacy broad Gmail query to the focused Banco Falabella query", () => {
@@ -241,16 +317,31 @@ describe("MIME PDF extraction & Gmail IMAP query builder", () => {
     ).toBe(true);
   });
 
-  it("archives PDFs without overwriting colliding filenames", () => {
+  it("encrypts archived PDFs at rest without overwriting colliding filenames and decrypts transparently", () => {
     const dir = mkdtempSync(join(tmpdir(), "tranki-archive-test-"));
     try {
-      const b1 = new Uint8Array([1, 2, 3, 4]);
-      const b2 = new Uint8Array([5, 6, 7, 8]);
-      const p1 = savePdfToArchive(dir, "cartola.pdf", "2026-11-30", b1, sha256Hex(b1));
-      const p2 = savePdfToArchive(dir, "cartola.pdf", "2026-11-30", b2, sha256Hex(b2));
+      const b1 = new Uint8Array([37, 80, 68, 70, 1, 2, 3, 4]);
+      const b2 = new Uint8Array([37, 80, 68, 70, 5, 6, 7, 8]);
+      const p1 = savePdfToArchive(dir, "cartola.pdf", "2026-11-30", b1, sha256Hex(b1), {});
+      const p2 = savePdfToArchive(dir, "cartola.pdf", "2026-11-30", b2, sha256Hex(b2), {});
       expect(p1).not.toBe(p2);
-      expect(new Uint8Array(readFileSync(p1))).toEqual(b1);
-      expect(new Uint8Array(readFileSync(p2))).toEqual(b2);
+      expect(p1.endsWith(".pdf.enc")).toBe(true);
+      expect(p2.endsWith(".pdf.enc")).toBe(true);
+      expect(statSync(p1).mode & 0o777).toBe(0o600);
+
+      // Raw bytes on disk are encrypted (not plaintext PDF bytes)
+      const raw1 = new Uint8Array(readFileSync(p1));
+      expect(isEncryptedBlob(raw1)).toBe(true);
+      expect(raw1).not.toEqual(b1);
+
+      // Transparent decryption restores exact original PDF bytes
+      expect(readArchivedPdf(p1, {})).toEqual(b1);
+      expect(readArchivedPdf(p2, {})).toEqual(b2);
+
+      // Backwards compatibility: legacy unencrypted PDFs still read cleanly
+      const legacyPath = join(dir, "legacy.pdf");
+      writeFileSync(legacyPath, b1);
+      expect(readArchivedPdf(legacyPath, {})).toEqual(b1);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -11,6 +11,8 @@ coverage/
 *.pdf
 *.csv
 .pdf-passwords
+.master.key
+*.enc
 *.pem
 *.key
 .vscode/

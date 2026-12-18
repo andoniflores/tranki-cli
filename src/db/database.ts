@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { ensurePrivateDir, restrictFilePermissions } from "../core/crypto.js";
 import { findUnconfiguredCardholders } from "../core/cardholders.js";
 import { DEFAULT_CATEGORIES } from "../core/categories.js";
 import { monthDateRange } from "../core/chilean.js";
@@ -83,11 +83,14 @@ export class TrankiDatabase {
   constructor(dbPath: string = resolveDefaultDbPath()) {
     this.path = dbPath;
     if (dbPath !== ":memory:") {
-      mkdirSync(dirname(dbPath), { recursive: true });
+      ensurePrivateDir(dirname(dbPath));
     }
     this.db = new DatabaseSync(dbPath);
     if (dbPath !== ":memory:") {
       this.db.exec("PRAGMA journal_mode = WAL;");
+      restrictFilePermissions(dbPath);
+      restrictFilePermissions(`${dbPath}-wal`);
+      restrictFilePermissions(`${dbPath}-shm`);
     }
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.migrate();

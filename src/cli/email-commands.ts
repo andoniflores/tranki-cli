@@ -12,6 +12,7 @@ import {
   clearEmailConfig,
   loadEmailConfig,
   normalizeAppPassword,
+  readArchivedPdf,
   resolveDefaultStatementsDir,
   resolveEmailConfigPath,
   saveEmailConfig,
@@ -217,7 +218,7 @@ ${c.bold("How to get your Google App Password (30 seconds):")}
 
   console.log(
     c.green(
-      `\n✓ Saved email config to ${configPath} (permissions 0600)${noSavePass ? " [password omitted — set TRANKI_EMAIL_PASS when syncing]" : ""}.`,
+      `\n✓ Saved email config to ${configPath} (0600${noSavePass ? ", password omitted — set TRANKI_EMAIL_PASS when syncing" : ", App Password encrypted with AES-256-GCM"}).`,
     ),
   );
   console.log(
@@ -423,10 +424,10 @@ export async function cmdEmailSync(
         }
         continue;
       }
-      const bytes = new Uint8Array(readFileSync(att.savedPath));
+      const bytes = readArchivedPdf(att.savedPath);
       const sha256 = att.sha256 ?? sha256Hex(bytes);
       const outcome = await importSinglePdfBytes(ctx, {
-        filename: basename(att.savedPath),
+        filename: att.filename || basename(att.savedPath).replace(/\.enc$/i, ""),
         bytes,
         passwords,
         accountOverride,
@@ -881,7 +882,7 @@ function cmdEmailStatus(ctx: CliContext): void {
 
   console.log(`  Account:        ${c.cyan(cfg.user)} (${cfg.host}:${cfg.port})`);
   console.log(
-    `  Auth:           ${cfg.pass ? c.green("App Password configured") : c.yellow("TRANKI_EMAIL_PASS env / prompt")}`,
+    `  Auth:           ${cfg.pass ? c.green("App Password configured (AES-256-GCM encrypted)") : c.yellow("TRANKI_EMAIL_PASS env / prompt")}`,
   );
   console.log(`  Query:          ${c.dim(cfg.query)}`);
   console.log(`  Archive Dir:    ${c.dim(cfg.statementsDir)}`);

@@ -36,6 +36,7 @@ export function parseArgv(argv: readonly string[]): ParsedArgs {
     "all",
     "dry-run",
     "income",
+    "credits",
     "uncategorized",
     "transfers",
     "essential",

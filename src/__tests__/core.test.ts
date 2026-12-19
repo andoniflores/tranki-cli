@@ -154,6 +154,8 @@ describe("InternalTransfer detection", () => {
       accountKind: "checking",
       statementId: null,
       occurredOn: "2026-11-18",
+      budgetMonth: null,
+      effectiveMonth: "2026-11",
       rawDescription: "PAGO TARJETA CMR",
       normalizedMerchant: "PAGO TARJETA CMR",
       direction: "debit",

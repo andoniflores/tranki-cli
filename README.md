@@ -90,6 +90,11 @@ Pull all historical and new Banco Falabella PDF statements directly from Gmail (
    tranki categories add "Amoblado Casa"
    tranki tx exclude <txId1> <txId2> --reason "Mudanza / Regalo familiar"
    tranki tx --excluded
+   tranki tx --income --month 2026-11
+   # Re-target a late-landing salary to the month it belongs to (keeps bank date intact):
+   tranki tx move <txId> 2026-10
+   # Align credit card charges to their statement billing month (e.g. 30 Oct–29 Nov -> 2026-11):
+   tranki config cc-month statement
    # Optional LLM batch classification for remaining unknowns (encrypted key + safe limits):
    tranki ai setup          # Saves provider/model/API key encrypted (AES-256-GCM, 0600) in ~/.tranki/ai-config.json
    tranki ai status         # Inspect configured provider, model, key source (never prints key)

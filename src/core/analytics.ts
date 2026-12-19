@@ -42,10 +42,23 @@ export interface CardholderSpendRow {
   percentOfSpend: number;
 }
 
+export interface IncomeItemRow {
+  id: string;
+  occurredOn: string;
+  budgetMonth: string | null;
+  effectiveMonth: string;
+  description: string;
+  merchant: string;
+  categoryKey: string | null;
+  accountName: string;
+  amount: number;
+}
+
 export interface MonthlySummary {
   month: string;
   prevMonth: string;
   totalIncome: number;
+  incomeItems: IncomeItemRow[];
   totalExpenses: number;
   netSavings: number;
   savingsRatePct: number;
@@ -157,6 +170,7 @@ export function computeMonthlySummary(
     string,
     { label: string; amount: number; count: number }
   >();
+  const incomeItems: IncomeItemRow[] = [];
 
   for (const tx of allTxs) {
     if (tx.internalTransferPairId || tx.categoryKey === "internal_transfer") {
@@ -179,6 +193,17 @@ export function computeMonthlySummary(
 
     if (isIncomeTx(tx)) {
       totalIncome += tx.amount;
+      incomeItems.push({
+        id: tx.id,
+        occurredOn: tx.occurredOn,
+        budgetMonth: tx.budgetMonth,
+        effectiveMonth: tx.effectiveMonth,
+        description: tx.rawDescription,
+        merchant: tx.normalizedMerchant,
+        categoryKey: tx.categoryKey,
+        accountName: tx.accountName ?? tx.accountId,
+        amount: tx.amount,
+      });
       continue;
     }
 
@@ -387,6 +412,10 @@ export function computeMonthlySummary(
     }))
     .sort((a, b) => b.totalAmount - a.totalAmount);
 
+  incomeItems.sort(
+    (a, b) => b.amount - a.amount || b.occurredOn.localeCompare(a.occurredOn),
+  );
+
   const netSavings = totalIncome - totalExpenses;
   const savingsRatePct =
     totalIncome > 0 ? Math.round((netSavings / totalIncome) * 1000) / 10 : 0;
@@ -395,6 +424,7 @@ export function computeMonthlySummary(
     month,
     prevMonth,
     totalIncome,
+    incomeItems,
     totalExpenses,
     netSavings,
     savingsRatePct,
@@ -814,7 +844,7 @@ export function extractActiveInstallments(
   // Group by account + merchant + totalInstallments + monthlyAmount to find latest billed cuota
   const planMap = new Map<string, TransactionRecord>();
   for (const tx of installmentTxs) {
-    const txMonth = tx.occurredOn.slice(0, 7);
+    const txMonth = tx.effectiveMonth || tx.occurredOn.slice(0, 7);
     if (asOfMonth && txMonth > asOfMonth) continue;
 
     const key = `${tx.accountId}|${tx.normalizedMerchant}|${tx.installmentTotal}|${tx.amount}`;
@@ -831,7 +861,7 @@ export function extractActiveInstallments(
 
   const plans: ActiveInstallmentPlan[] = [];
   for (const [key, tx] of planMap.entries()) {
-    const lastSeenMonth = tx.occurredOn.slice(0, 7);
+    const lastSeenMonth = tx.effectiveMonth || tx.occurredOn.slice(0, 7);
     const current = tx.installmentCurrent!;
     const total = tx.installmentTotal!;
     const remaining = Math.max(0, total - current);

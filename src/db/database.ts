@@ -5,7 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { ensurePrivateDir, restrictFilePermissions } from "../core/crypto.js";
 import { findUnconfiguredCardholders } from "../core/cardholders.js";
 import { DEFAULT_CATEGORIES } from "../core/categories.js";
-import { monthDateRange } from "../core/chilean.js";
+import { normalizeMonth } from "../core/chilean.js";
 import type {
   Account,
   AccountCardholder,
@@ -18,6 +18,7 @@ import type {
   CategoryKind,
   CategorySource,
   Commitment,
+  CreditCardMonthMode,
   CurrencyCode,
   EmailAttachmentStatus,
   EmailSyncedAttachment,
@@ -170,6 +171,7 @@ export class TrankiDatabase {
         account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
         statement_id TEXT REFERENCES statements(id) ON DELETE CASCADE,
         occurred_on TEXT NOT NULL,
+        budget_month TEXT,
         raw_description TEXT NOT NULL,
         normalized_merchant TEXT NOT NULL,
         direction TEXT NOT NULL,
@@ -300,6 +302,8 @@ export class TrankiDatabase {
     // Additive schema upgrades for existing SQLite databases
     this.ensureColumn("transactions", "excluded_from_budget", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("transactions", "exclude_reason", "TEXT");
+    this.ensureColumn("transactions", "budget_month", "TEXT");
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_tx_budget_month ON transactions(budget_month);");
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {
@@ -334,6 +338,15 @@ export class TrankiDatabase {
     insertSetting.run("locale", "es");
     insertSetting.run("currency", "CLP");
     insertSetting.run("expected_monthly_income", "0");
+    insertSetting.run("cc_month_mode", "calendar");
+  }
+
+  private effectiveMonthSql(mode?: CreditCardMonthMode): string {
+    const resolved = mode ?? this.getSettings().ccMonthMode;
+    if (resolved === "statement") {
+      return `COALESCE(t.budget_month, CASE WHEN a.kind = 'credit_card' AND s.period_end IS NOT NULL THEN substr(s.period_end, 1, 7) ELSE substr(t.occurred_on, 1, 7) END)`;
+    }
+    return `COALESCE(t.budget_month, substr(t.occurred_on, 1, 7))`;
   }
 
   // --- Settings ---
@@ -351,6 +364,8 @@ export class TrankiDatabase {
         map.get("expected_monthly_income") ?? "0",
         10,
       ) || 0,
+      ccMonthMode:
+        map.get("cc_month_mode") === "statement" ? "statement" : "calendar",
     };
   }
 
@@ -371,6 +386,12 @@ export class TrankiDatabase {
       stmt.run(
         "expected_monthly_income",
         String(Math.max(0, Math.round(patch.expectedMonthlyIncome))),
+      );
+    }
+    if (patch.ccMonthMode !== undefined) {
+      stmt.run(
+        "cc_month_mode",
+        patch.ccMonthMode === "statement" ? "statement" : "calendar",
       );
     }
     return this.getSettings();
@@ -819,12 +840,16 @@ export class TrankiDatabase {
   }
 
   getTransactionById(id: string): TransactionRecord | undefined {
+    const effMonth = this.effectiveMonthSql();
     const row = this.db
       .prepare(
         `SELECT t.*, a.name AS account_name, a.kind AS account_kind,
+                s.period_end AS statement_period_end,
+                ${effMonth} AS effective_month,
                 ac.label AS cardholder_label, m.display_name AS member_name
          FROM transactions t
          JOIN accounts a ON a.id = t.account_id
+         LEFT JOIN statements s ON s.id = t.statement_id
          LEFT JOIN account_cardholders ac ON ac.account_id = t.account_id AND ac.code = t.cardholder_code
          LEFT JOIN members m ON m.id = t.attributed_member_id
          WHERE t.id = ?`,
@@ -834,13 +859,13 @@ export class TrankiDatabase {
   }
 
   listTransactions(filter: TransactionFilter = {}): TransactionRecord[] {
+    const effMonth = this.effectiveMonthSql();
     const where: string[] = [];
     const params: Array<string | number> = [];
 
     if (filter.month) {
-      const { start, end } = monthDateRange(filter.month);
-      where.push("t.occurred_on >= ? AND t.occurred_on <= ?");
-      params.push(start, end);
+      where.push(`${effMonth} = ?`);
+      params.push(normalizeMonth(filter.month));
     }
     if (filter.from) {
       where.push("t.occurred_on >= ?");
@@ -902,10 +927,13 @@ export class TrankiDatabase {
 
     const sql = `
       SELECT t.*, a.name AS account_name, a.kind AS account_kind,
+             s.period_end AS statement_period_end,
+             ${effMonth} AS effective_month,
              ac.label AS cardholder_label, m.display_name AS member_name,
              (SELECT COUNT(*) FROM transaction_splits ts WHERE ts.transaction_id = t.id) AS split_count
       FROM transactions t
       JOIN accounts a ON a.id = t.account_id
+      LEFT JOIN statements s ON s.id = t.statement_id
       LEFT JOIN account_cardholders ac ON ac.account_id = t.account_id AND ac.code = t.cardholder_code
       LEFT JOIN members m ON m.id = t.attributed_member_id
       ${whereClause}
@@ -918,11 +946,14 @@ export class TrankiDatabase {
   }
 
   getDistinctMonths(): string[] {
+    const effMonth = this.effectiveMonthSql();
     const rows = this.db
       .prepare(
-        `SELECT DISTINCT substr(occurred_on, 1, 7) AS month
-         FROM transactions
-         WHERE is_synthetic_adjustment = 0
+        `SELECT DISTINCT ${effMonth} AS month
+         FROM transactions t
+         JOIN accounts a ON a.id = t.account_id
+         LEFT JOIN statements s ON s.id = t.statement_id
+         WHERE t.is_synthetic_adjustment = 0
          ORDER BY month DESC`,
       )
       .all() as Array<{ month: string }>;
@@ -931,12 +962,16 @@ export class TrankiDatabase {
 
   findTransactionByPrefix(idOrPrefix: string): TransactionRecord | undefined {
     const trimmed = idOrPrefix.trim();
+    const effMonth = this.effectiveMonthSql();
     const row = this.db
       .prepare(
         `SELECT t.*, a.name AS account_name, a.kind AS account_kind,
+                s.period_end AS statement_period_end,
+                ${effMonth} AS effective_month,
                 ac.label AS cardholder_label, m.display_name AS member_name
          FROM transactions t
          JOIN accounts a ON a.id = t.account_id
+         LEFT JOIN statements s ON s.id = t.statement_id
          LEFT JOIN account_cardholders ac ON ac.account_id = t.account_id AND ac.code = t.cardholder_code
          LEFT JOIN members m ON m.id = t.attributed_member_id
          WHERE t.id = ? OR t.id LIKE ?
@@ -944,6 +979,19 @@ export class TrankiDatabase {
       )
       .get(trimmed, `${trimmed}%`) as Record<string, unknown> | undefined;
     return row ? this.mapTxRow(row) : undefined;
+  }
+
+  setTransactionBudgetMonth(
+    txIdOrPrefix: string,
+    budgetMonth: string | null,
+  ): TransactionRecord | undefined {
+    const tx = this.findTransactionByPrefix(txIdOrPrefix);
+    if (!tx) return undefined;
+    const normalized = budgetMonth !== null ? normalizeMonth(budgetMonth) : null;
+    this.db
+      .prepare(`UPDATE transactions SET budget_month = ? WHERE id = ?`)
+      .run(normalized, tx.id);
+    return this.getTransactionById(tx.id);
   }
 
   setTransactionExcluded(
@@ -1014,13 +1062,17 @@ export class TrankiDatabase {
     amount: number,
     direction: TransactionDirection,
   ): TransactionRecord[] {
+    const effMonth = this.effectiveMonthSql();
     const rows = this.db
       .prepare(
         `SELECT t.*, a.name AS account_name, a.kind AS account_kind,
+                s.period_end AS statement_period_end,
+                ${effMonth} AS effective_month,
                 ac.label AS cardholder_label, m.display_name AS member_name,
                 (SELECT COUNT(*) FROM transaction_splits ts WHERE ts.transaction_id = t.id) AS split_count
          FROM transactions t
          JOIN accounts a ON a.id = t.account_id
+         LEFT JOIN statements s ON s.id = t.statement_id
          LEFT JOIN account_cardholders ac ON ac.account_id = t.account_id AND ac.code = t.cardholder_code
          LEFT JOIN members m ON m.id = t.attributed_member_id
          WHERE t.amount = ?
@@ -1779,7 +1831,16 @@ export class TrankiDatabase {
       accountName: r.account_name ? String(r.account_name) : undefined,
       accountKind: r.account_kind ? (String(r.account_kind) as AccountKind) : undefined,
       statementId: r.statement_id ? String(r.statement_id) : null,
+      statementPeriodEnd: r.statement_period_end
+        ? String(r.statement_period_end)
+        : null,
       occurredOn: String(r.occurred_on),
+      budgetMonth: r.budget_month ? String(r.budget_month) : null,
+      effectiveMonth: r.effective_month
+        ? String(r.effective_month)
+        : r.budget_month
+          ? String(r.budget_month)
+          : String(r.occurred_on).slice(0, 7),
       rawDescription: String(r.raw_description),
       normalizedMerchant: String(r.normalized_merchant),
       direction: String(r.direction) as TransactionDirection,

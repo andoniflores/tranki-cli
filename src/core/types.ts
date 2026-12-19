@@ -12,6 +12,8 @@ export type CategoryKind = "expense" | "income" | "transfer";
 
 export type CategorySource = "user" | "user_rule" | "chilean_catalog" | "ai_fallback";
 
+export type CreditCardMonthMode = "calendar" | "statement";
+
 export type StatementSourceId =
   | "banco-falabella-cc-text"
   | "banco-falabella-cmr-text"
@@ -126,7 +128,12 @@ export interface TransactionRecord {
   accountName?: string;
   accountKind?: AccountKind;
   statementId: string | null;
+  statementPeriodEnd?: string | null;
   occurredOn: string;
+  /** Optional manual budget month override (`YYYY-MM`); keeps bank `occurredOn` intact. */
+  budgetMonth: string | null;
+  /** Effective budget month (`YYYY-MM`) after applying manual override and `ccMonthMode`. */
+  effectiveMonth: string;
   rawDescription: string;
   normalizedMerchant: string;
   direction: TransactionDirection;
@@ -247,6 +254,8 @@ export interface AppSettings {
   locale: Locale;
   currency: CurrencyCode;
   expectedMonthlyIncome: number;
+  /** Whether credit card transactions are bucketed by `calendar` date or `statement` period_end month. */
+  ccMonthMode: CreditCardMonthMode;
 }
 
 export type EmailAttachmentStatus =

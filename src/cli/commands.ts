@@ -239,8 +239,11 @@ export function cmdConfig(ctx: CliContext, args: ParsedArgs): void {
       `  Expected Income:  ${fmt(settings.expectedMonthlyIncome, ctx.locale)}`,
     );
     console.log(
+      `  CC Month Mode:    ${c.cyan(settings.ccMonthMode)} ${c.dim(settings.ccMonthMode === "statement" ? "(credit cards aligned to statement billing month)" : "(calendar transaction date)")}`,
+    );
+    console.log(
       c.dim(
-        `\nUsage: tranki config locale es|en | tranki config income 2500000 | tranki config name "Mi Hogar"`,
+        `\nUsage: tranki config locale es|en | tranki config income 2500000 | tranki config name "Mi Hogar" | tranki config cc-month statement|calendar`,
       ),
     );
     return;
@@ -265,9 +268,22 @@ export function cmdConfig(ctx: CliContext, args: ParsedArgs): void {
     console.log(
       c.green(`✓ Expected monthly income set to ${fmt(amt, ctx.locale)}`),
     );
+  } else if (key === "cc-month" || key === "cc-cycle" || key === "ccMonthMode") {
+    const mode = val.toLowerCase();
+    if (mode !== "statement" && mode !== "calendar") {
+      throw new Error(`cc-month must be "statement" or "calendar"`);
+    }
+    ctx.db.updateSettings({ ccMonthMode: mode });
+    console.log(
+      c.green(
+        mode === "statement"
+          ? `✓ CC month mode set to "statement" (credit card charges now bucket into their statement period_end month, e.g. 30 Oct–29 Nov → 2026-11).`
+          : `✓ CC month mode set to "calendar" (credit card charges bucket by transaction calendar date).`,
+      ),
+    );
   } else {
     throw new Error(
-      `Unknown config key "${key}". Supported: locale, name, income`,
+      `Unknown config key "${key}". Supported: locale, name, income, cc-month`,
     );
   }
 }
@@ -662,6 +678,14 @@ export async function cmdTx(ctx: CliContext, args: ParsedArgs): Promise<void> {
     }
     console.log(renderSection(`Transaction ${tx.id.slice(0, 8)}`));
     console.log(`  Date:        ${tx.occurredOn}`);
+    if (tx.budgetMonth || tx.effectiveMonth !== tx.occurredOn.slice(0, 7)) {
+      const via = tx.budgetMonth
+        ? "manual override"
+        : "statement billing cycle";
+      console.log(
+        `  Budget Month:${" "}${c.cyan(tx.effectiveMonth)} ${c.dim(`(${via})`)}`,
+      );
+    }
     console.log(`  Account:     ${tx.accountName ?? tx.accountId}`);
     console.log(`  Description: ${tx.rawDescription}`);
     console.log(
@@ -751,6 +775,60 @@ export async function cmdTx(ctx: CliContext, args: ParsedArgs): Promise<void> {
     return;
   }
 
+  if (sub === "move" || sub === "retarget") {
+    const reset = getBoolFlag(args.flags, "reset");
+    const rest = args.positionals.slice(2);
+    if (reset) {
+      if (rest.length === 0) {
+        throw new Error(`Usage: tranki tx move <txId...> --reset`);
+      }
+      const updated = [];
+      for (const id of rest) {
+        const tx = ctx.db.setTransactionBudgetMonth(id, null);
+        if (!tx) throw new Error(`Transaction "${id}" not found.`);
+        updated.push(tx);
+      }
+      if (ctx.json) {
+        console.log(JSON.stringify(updated, null, 2));
+        return;
+      }
+      for (const tx of updated) {
+        console.log(
+          c.green(
+            `✓ Reset budget month for ${tx.id.slice(0, 8)} (${tx.occurredOn} · ${tx.rawDescription}) → ${tx.effectiveMonth}`,
+          ),
+        );
+      }
+      return;
+    }
+
+    if (rest.length < 2) {
+      throw new Error(
+        `Usage: tranki tx move <txId...> <YYYY-MM>  (or --reset to revert to bank date)`,
+      );
+    }
+    const targetMonth = normalizeMonth(rest[rest.length - 1]!);
+    const ids = rest.slice(0, -1);
+    const updated = [];
+    for (const id of ids) {
+      const tx = ctx.db.setTransactionBudgetMonth(id, targetMonth);
+      if (!tx) throw new Error(`Transaction "${id}" not found.`);
+      updated.push(tx);
+    }
+    if (ctx.json) {
+      console.log(JSON.stringify(updated, null, 2));
+      return;
+    }
+    for (const tx of updated) {
+      console.log(
+        c.green(
+          `✓ Re-targeted ${tx.id.slice(0, 8)} (${tx.occurredOn} · ${tx.rawDescription}) → budget month ${c.cyan(tx.effectiveMonth)}`,
+        ),
+      );
+    }
+    return;
+  }
+
   if (sub === "set") {
     const rest = args.positionals.slice(2);
     if (rest.length < 2) {
@@ -784,8 +862,17 @@ export async function cmdTx(ctx: CliContext, args: ParsedArgs): Promise<void> {
     ? ctx.db.findAccountByIdOrName(accountFlag)
     : undefined;
   const limitStr = getStringFlag(args.flags, "limit");
-  const limit = limitStr ? Number.parseInt(limitStr, 10) : 50;
+  const explicitLimit = limitStr ? Number.parseInt(limitStr, 10) : undefined;
+  const effectiveLimit =
+    explicitLimit !== undefined && Number.isFinite(explicitLimit) && explicitLimit > 0
+      ? explicitLimit
+      : monthFlag
+        ? undefined
+        : 50;
   const excludedOnly = getBoolFlag(args.flags, "excluded");
+  const incomeOnly =
+    getBoolFlag(args.flags, "income") || getBoolFlag(args.flags, "credits");
+  const transfersOnly = getBoolFlag(args.flags, "transfers");
   const sourceFlag = getStringFlag(args.flags, "source");
   const categorySource = sourceFlag
     ? parseCategorySourceFlag(sourceFlag)
@@ -799,12 +886,14 @@ export async function cmdTx(ctx: CliContext, args: ParsedArgs): Promise<void> {
     uncategorizedOnly: getBoolFlag(args.flags, "uncategorized"),
     cardholderCode: getStringFlag(args.flags, "cardholder"),
     merchantQuery: getStringFlag(args.flags, "merchant") ?? args.positionals[1],
-    transfersOnly: getBoolFlag(args.flags, "transfers"),
-    includeTransfers: !getBoolFlag(args.flags, "no-transfers"),
+    direction: incomeOnly ? "credit" : undefined,
+    transfersOnly,
+    includeTransfers:
+      transfersOnly || (!getBoolFlag(args.flags, "no-transfers") && !incomeOnly),
     excludedOnly,
     includeExcluded: true,
     includeSynthetic: false,
-    limit: Number.isFinite(limit) ? limit : 50,
+    limit: effectiveLimit,
   });
 
   if (ctx.json) {
@@ -818,12 +907,18 @@ export async function cmdTx(ctx: CliContext, args: ParsedArgs): Promise<void> {
   }
 
   const catMap = ctx.db.getCategoryMap();
-  const sourceSuffix = categorySource ? ` [source: ${categorySource}]` : "";
+  const titleTags = [
+    incomeOnly ? "credits/inflows" : null,
+    categorySource ? `source: ${categorySource}` : null,
+  ]
+    .filter(Boolean)
+    .join(", ");
+  const tagSuffix = titleTags ? ` [${titleTags}]` : "";
   console.log(
     renderSection(
       excludedOnly
         ? `Excluded / One-Off Transactions (${txs.length})`
-        : `Transactions${sourceSuffix} (${txs.length})`,
+        : `Transactions${tagSuffix} (${txs.length})`,
     ),
   );
   const rows = txs.map((tx) => {
@@ -846,9 +941,13 @@ export async function cmdTx(ctx: CliContext, args: ParsedArgs): Promise<void> {
       tx.installmentCurrent && tx.installmentTotal
         ? c.cyan(` [${tx.installmentCurrent}/${tx.installmentTotal}]`)
         : "";
+    const monthBadge =
+      tx.effectiveMonth !== tx.occurredOn.slice(0, 7)
+        ? c.cyan(` [→ ${tx.effectiveMonth}]`)
+        : "";
     return [
       tx.id.slice(0, 8),
-      tx.occurredOn,
+      `${tx.occurredOn}${monthBadge}`,
       `${tx.rawDescription}${cuotaBadge}`,
       catLabel,
       tx.cardholderLabel ?? tx.cardholderCode ?? c.dim("—"),
@@ -2486,6 +2585,60 @@ export async function cmdBudget(
 ): Promise<void> {
   const sub = args.positionals[1];
 
+  if (sub === "move" || sub === "retarget") {
+    const reset = getBoolFlag(args.flags, "reset");
+    const rest = args.positionals.slice(2);
+    if (reset) {
+      if (rest.length === 0) {
+        throw new Error(`Usage: tranki tx move <txId...> --reset`);
+      }
+      const updated = [];
+      for (const id of rest) {
+        const tx = ctx.db.setTransactionBudgetMonth(id, null);
+        if (!tx) throw new Error(`Transaction "${id}" not found.`);
+        updated.push(tx);
+      }
+      if (ctx.json) {
+        console.log(JSON.stringify(updated, null, 2));
+        return;
+      }
+      for (const tx of updated) {
+        console.log(
+          c.green(
+            `✓ Reset budget month for ${tx.id.slice(0, 8)} (${tx.occurredOn} · ${tx.rawDescription}) → ${tx.effectiveMonth}`,
+          ),
+        );
+      }
+      return;
+    }
+
+    if (rest.length < 2) {
+      throw new Error(
+        `Usage: tranki tx move <txId...> <YYYY-MM>  (or --reset to revert to bank date)`,
+      );
+    }
+    const targetMonth = normalizeMonth(rest[rest.length - 1]!);
+    const ids = rest.slice(0, -1);
+    const updated = [];
+    for (const id of ids) {
+      const tx = ctx.db.setTransactionBudgetMonth(id, targetMonth);
+      if (!tx) throw new Error(`Transaction "${id}" not found.`);
+      updated.push(tx);
+    }
+    if (ctx.json) {
+      console.log(JSON.stringify(updated, null, 2));
+      return;
+    }
+    for (const tx of updated) {
+      console.log(
+        c.green(
+          `✓ Re-targeted ${tx.id.slice(0, 8)} (${tx.occurredOn} · ${tx.rawDescription}) → budget month ${c.cyan(tx.effectiveMonth)}`,
+        ),
+      );
+    }
+    return;
+  }
+
   if (sub === "set") {
     const categoryKey = args.positionals[2];
     const rawAmount = args.positionals[3];
@@ -2778,6 +2931,7 @@ export function cmdReport(
   const scopeLabel = [
     settings.householdName,
     month,
+    settings.ccMonthMode === "statement" ? "CC: statement cycle" : null,
     account ? account.name : null,
     cardholderCode ? `Card ${cardholderCode}` : null,
   ]
@@ -2843,6 +2997,45 @@ export function cmdReport(
     console.log(
       c.yellow(
         `  ⚠ ${summary.uncategorizedCount} tx (${fmt(summary.uncategorizedAmount, ctx.locale)}) — ${t(ctx.locale, "uncategorizedAlert")}`,
+      ),
+    );
+  }
+
+  // Income Breakdown (full report only)
+  if (!compact && summary.incomeItems.length > 0) {
+    const catMap = ctx.db.getCategoryMap();
+    console.log(
+      renderSection(
+        ctx.locale === "es"
+          ? `Desglose de Ingresos (${summary.incomeItems.length})`
+          : `Income Breakdown (${summary.incomeItems.length})`,
+      ),
+    );
+    console.log(
+      renderTable(
+        [
+          { header: "ID" },
+          { header: t(ctx.locale, "colDate") },
+          { header: t(ctx.locale, "colDescription"), maxWidth: 38 },
+          { header: t(ctx.locale, "colCategory"), maxWidth: 20 },
+          { header: t(ctx.locale, "colAmount"), align: "right" },
+        ],
+        summary.incomeItems.map((item) => {
+          const movedBadge =
+            item.effectiveMonth !== item.occurredOn.slice(0, 7)
+              ? c.cyan(` [→ ${item.effectiveMonth}]`)
+              : "";
+          const catLabel = item.categoryKey
+            ? getCategoryLabel(catMap.get(item.categoryKey), item.categoryKey, ctx.locale)
+            : c.dim("—");
+          return [
+            item.id.slice(0, 8),
+            `${item.occurredOn}${movedBadge}`,
+            item.description,
+            catLabel,
+            c.green(`+${fmt(item.amount, ctx.locale)}`),
+          ];
+        }),
       ),
     );
   }

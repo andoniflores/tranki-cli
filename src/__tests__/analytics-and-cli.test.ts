@@ -1,9 +1,13 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { seedDemoData } from "../cli/demo.js";
 import {
   exportMonthlyHtmlReport,
   exportTransactionsCsv,
 } from "../cli/export-html.js";
+import { runCli } from "../cli/index.js";
 import {
   analyzeCuts,
   computeMonthlySummary,
@@ -307,6 +311,162 @@ describe("TrankiDatabase, Analytics, Cut-Finder & Reallocation Simulator", () =>
       expect(sameAmt.map((t) => t.id)).toEqual([tx2.id, tx1.id]);
     } finally {
       db.close();
+    }
+  });
+
+  it("supports re-targeting budget_month (`tx move`), CC billing-cycle alignment (`cc-month statement`), `tx --income`, and report income breakdown", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tranki-budget-month-"));
+    const dbPath = join(dir, "test.db");
+    const logs: string[] = [];
+    const origLog = console.log;
+    console.log = (...args: unknown[]) => logs.push(args.join(" "));
+
+    try {
+      const db = new TrankiDatabase(dbPath);
+      const cc = db.createAccount({
+        name: "Cuenta Corriente",
+        bankCode: "banco-falabella",
+        kind: "checking",
+      });
+      const cmr = db.createAccount({
+        name: "Tarjeta CMR",
+        bankCode: "banco-falabella",
+        kind: "credit_card",
+      });
+
+      // Late October salary lands on Monday Nov 2; November salary lands Nov 30
+      const octSalaryLate = db.addManualTransaction({
+        accountId: cc.id,
+        occurredOn: "2026-11-02",
+        rawDescription: "ABONO SUELDO OCTUBRE",
+        normalizedMerchant: "ABONO SUELDO OCTUBRE",
+        direction: "credit",
+        amount: 2_500_000,
+        categoryKey: "income",
+      });
+      db.addManualTransaction({
+        accountId: cc.id,
+        occurredOn: "2026-11-30",
+        rawDescription: "ABONO SUELDO NOVIEMBRE",
+        normalizedMerchant: "ABONO SUELDO NOVIEMBRE",
+        direction: "credit",
+        amount: 2_600_000,
+        categoryKey: "income",
+      });
+
+      // Import a CMR statement spanning 2026-10-30..2026-11-29 with a purchase on 2026-10-30
+      db.importParsedStatement({
+        accountId: cmr.id,
+        filename: "Estado de Cuenta CMR_112026.pdf",
+        reconciled: true,
+        statement: {
+          sourceId: "banco-falabella-cmr-pdf",
+          periodStart: "2026-10-30",
+          periodEnd: "2026-11-29",
+          currency: "CLP",
+          openingBalance: 0,
+          closingBalance: 150_000,
+          transactions: [
+            {
+              occurredOn: "2026-10-30",
+              rawDescription: "JUMBO COSTANERA",
+              normalizedMerchant: "JUMBO COSTANERA",
+              direction: "debit",
+              amount: 100_000,
+              currency: "CLP",
+            },
+            {
+              occurredOn: "2026-11-12",
+              rawDescription: "LIDER EXPRESS",
+              normalizedMerchant: "LIDER EXPRESS",
+              direction: "debit",
+              amount: 50_000,
+              currency: "CLP",
+            },
+          ],
+        },
+        resolveCategory: () => ({ categoryKey: "groceries", source: "chilean_catalog" }),
+      });
+
+      // Initially (calendar mode): Nov has both salaries (5.1M) and only 50k expense; Oct has 0 income and 100k expense
+      const novBefore = computeMonthlySummary(db, "2026-11");
+      const octBefore = computeMonthlySummary(db, "2026-10");
+      expect(novBefore.totalIncome).toBe(5_100_000);
+      expect(novBefore.incomeItems).toHaveLength(2);
+      expect(novBefore.totalExpenses).toBe(50_000);
+      expect(octBefore.totalIncome).toBe(0);
+      expect(octBefore.totalExpenses).toBe(100_000);
+      db.close();
+
+      // 1) Move the Nov 2 salary to 2026-10 via CLI
+      logs.length = 0;
+      expect(
+        await runCli(["tx", "move", octSalaryLate.id.slice(0, 8), "2026-10", "--db", dbPath]),
+      ).toBe(0);
+      expect(logs.join("\n")).toContain("2026-10");
+
+      // 2) Enable CC statement cycle alignment (`tranki config cc-month statement`)
+      logs.length = 0;
+      expect(
+        await runCli(["config", "cc-month", "statement", "--db", dbPath]),
+      ).toBe(0);
+
+      // Verify October now has the moved 2.5M salary and 0 CMR expenses,
+      // while November has ONLY the 2.6M Nov salary AND both CMR charges (150k total)!
+      const verifyDb = new TrankiDatabase(dbPath);
+      const octAfter = computeMonthlySummary(verifyDb, "2026-10");
+      const novAfter = computeMonthlySummary(verifyDb, "2026-11");
+      expect(octAfter.totalIncome).toBe(2_500_000);
+      expect(octAfter.incomeItems[0]?.occurredOn).toBe("2026-11-02");
+      expect(octAfter.incomeItems[0]?.effectiveMonth).toBe("2026-10");
+      expect(octAfter.totalExpenses).toBe(0);
+
+      expect(novAfter.totalIncome).toBe(2_600_000);
+      expect(novAfter.incomeItems).toHaveLength(1);
+      expect(novAfter.totalExpenses).toBe(150_000);
+      verifyDb.close();
+
+      // 3) `tranki tx --income --month 2026-10` returns only the moved credit
+      logs.length = 0;
+      expect(
+        await runCli(["tx", "--income", "--month", "2026-10", "--db", dbPath, "--json"]),
+      ).toBe(0);
+      const octInflows = JSON.parse(logs.join("\n")) as Array<{
+        occurredOn: string;
+        budgetMonth: string | null;
+        effectiveMonth: string;
+        amount: number;
+      }>;
+      expect(octInflows).toHaveLength(1);
+      expect(octInflows[0]).toMatchObject({
+        occurredOn: "2026-11-02",
+        budgetMonth: "2026-10",
+        effectiveMonth: "2026-10",
+        amount: 2_500_000,
+      });
+
+      // 4) `tranki report 2026-11` displays Income Breakdown and CC statement cycle badge
+      logs.length = 0;
+      expect(
+        await runCli(["report", "2026-11", "--db", dbPath, "--en"]),
+      ).toBe(0);
+      const reportOut = logs.join("\n");
+      expect(reportOut).toContain("CC: statement cycle");
+      expect(reportOut).toContain("Income Breakdown (1)");
+      expect(reportOut).toContain("ABONO SUELDO NOVIEMBRE");
+
+      // 5) `tranki tx move <id> --reset` reverts manual budget_month back to calendar month
+      logs.length = 0;
+      expect(
+        await runCli(["tx", "move", octSalaryLate.id.slice(0, 8), "--reset", "--db", dbPath]),
+      ).toBe(0);
+      const resetDb = new TrankiDatabase(dbPath);
+      expect(resetDb.getTransactionById(octSalaryLate.id)?.budgetMonth).toBeNull();
+      expect(resetDb.getTransactionById(octSalaryLate.id)?.effectiveMonth).toBe("2026-11");
+      resetDb.close();
+    } finally {
+      console.log = origLog;
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

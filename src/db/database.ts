@@ -492,22 +492,22 @@ export class TrankiDatabase {
     return this.findAccountByIdOrName(id)!;
   }
 
-  getOrCreateAccountForSource(sourceId: StatementSourceId): Account {
-    const isCmr = sourceId.includes("cmr");
-    const isCc = sourceId.includes("-cc-");
-    const kind: AccountKind = isCmr
-      ? "credit_card"
-      : isCc
-        ? "checking"
-        : "checking";
-    const bankCode = sourceId.startsWith("banco-falabella")
-      ? "banco-falabella"
-      : "other";
-    const defaultName = isCmr
-      ? "Tarjeta CMR Banco Falabella"
-      : isCc
-        ? "Cuenta Corriente Banco Falabella"
-        : "Cuenta Principal";
+  getOrCreateAccountForSource(sourceId: StatementSourceId, name?: string): Account {
+    const isCard = sourceId.includes("cmr") || sourceId === "banco-chile-visa-pdf";
+    const kind: AccountKind = isCard ? "credit_card" : "checking";
+    const bank = [
+      { code: "banco-falabella", name: "Banco Falabella", card: "Tarjeta CMR" },
+      { code: "banco-chile", name: "Banco de Chile / Edwards", card: "Tarjeta Visa" },
+      { code: "banco-bice", name: "Banco BICE" },
+    ].find(({ code }) => sourceId.startsWith(`${code}-`));
+    const bankCode = bank?.code ?? "other";
+    const defaultName = bank
+      ? `${isCard && bank.card ? bank.card : "Cuenta Corriente"} ${bank.name}`
+      : "Cuenta Principal";
+
+    if (name) {
+      return this.findAccountByIdOrName(name) ?? this.createAccount({ name, bankCode, kind, currency: "CLP" });
+    }
 
     const existing = this.db
       .prepare(

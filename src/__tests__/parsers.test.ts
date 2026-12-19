@@ -1,10 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
+  BancoBiceCheckingPdfSource,
+  BancoChileCheckingPdfSource,
+  BancoChileVisaPdfSource,
   BancoFalabellaCcPdfSource,
   BancoFalabellaCmrPdfSource,
   BancoFalabellaCuentaCorrienteSource,
   GenericCsvStatementSource,
   extractPdfDocument,
+  groupItemsIntoRows,
+  joinRowItems,
   parseAndReconcile,
   type PdfDocumentContent,
   type PdfTextItem,
@@ -36,6 +41,85 @@ function buildPdfDoc(pagesItems: PdfTextItem[][]): PdfDocumentContent {
 function makeInput(filename: string, pdf: PdfDocumentContent): StatementInput {
   return { filename, textContent: pdf.fullText, pdf };
 }
+
+it("reconciles BICE daily balances across a year rollover and ignores the overdraft column", () => {
+  const source = new BancoBiceCheckingPdfSource();
+  const items = [
+    item(20, 600, "30/12"), item(88, 600, "Saldo Inicial"), item(465, 600, "1.000,00"),
+    item(20, 580, "31/12 12345678"), item(88, 580, "Cargo Banco BICE"), item(318, 580, "1.500,00"),
+    item(465, 580, "-500,00"), item(552, 580, "500,00"),
+    item(20, 556, "02/01 12345679"), item(88, 556, "Abono por transferencia"), item(395, 556, "750,00"),
+    item(465, 556, "250,00"), item(88, 547, "el 2026-01-01 a las 12:00"),
+  ];
+  const input = makeInput("PDF202601031234567890_1.pdf", buildPdfDoc([items]));
+  expect(source.canParse(input)).toBe(true);
+  const { statement } = parseAndReconcile(source, input);
+  expect(statement.transactions).toMatchObject([
+    { occurredOn: "2025-12-31", amount: 1_500, direction: "debit", externalReference: "12345678" },
+    { occurredOn: "2026-01-02", amount: 750, direction: "credit" },
+  ]);
+
+  const wrongBalance = items.map((entry) => entry.x === 465 && entry.y === 580 ? { ...entry, str: "-499,00" } : entry);
+  expect(() => parseAndReconcile(source, makeInput(input.filename, buildPdfDoc([wrongBalance])))).toThrow(/daily balance does not reconcile/);
+});
+
+describe("Banco de Chile / Edwards PDF statements", () => {
+  function statementInput(items: PdfTextItem[][]): StatementInput {
+    const input = makeInput("statement.pdf", buildPdfDoc(items));
+    input.textContent = items.map((page) => groupItemsIntoRows(page).map((row) => joinRowItems(row.items)).join("\n")).join("\n\n");
+    return input;
+  }
+
+  it("recognizes debit and credit columns and resolves dates across New Year", () => {
+    const source = new BancoChileCheckingPdfSource();
+    const input = statementInput([[
+      item(309, 620, "DESDE: 29/12/2025"), item(453, 620, "HASTA: 05/01/2026"),
+      item(80, 600, "DETALLE DE TRANSACCION"), item(420, 600, "MONTO DEPOSITOS"),
+      item(28, 580, "29/12"), item(59, 580, "SALDO INICIAL"), item(544, 580, "100.000"),
+      item(28, 568, "30/12"), item(59, 568, "Compra tienda"), item(390, 568, "10.000"),
+      item(28, 556, "02/01"), item(59, 556, "Abono"), item(460, 556, "2.000"),
+      item(28, 544, "05/01"), item(59, 544, "SALDO FINAL"), item(544, 544, "92.000"),
+      item(150, 100, "WWW.BANCOEDWARDS.CL"),
+    ]]);
+    expect(source.canParse(input)).toBe(true);
+    const { statement } = parseAndReconcile(source, input);
+    expect(statement.transactions).toMatchObject([
+      { occurredOn: "2025-12-30", direction: "debit", amount: 10_000 },
+      { occurredOn: "2026-01-02", direction: "credit", amount: 2_000 },
+    ]);
+  });
+
+  it("uses the billed installment, ignores informational repeats and keeps international figures out of CLP", () => {
+    const source = new BancoChileVisaPdfSource();
+    const tableHeader = (y: number) => item(115, y, "DESCRIPCION OPERACION O COBRO  CARGOS DEL MES");
+    const purchase = (y: number) => [
+      item(105, y, "06/11/26"), item(143, y, "123456789012 Compra tienda"),
+      item(415, y, "45.000"), item(507, y, "02/03"), item(567, y, "15.000"),
+    ];
+    const input = statementInput([[
+      item(180, 730, "ESTADO DE CUENTA NACIONAL DE TARJETA DE CREDITO"),
+      item(415, 500, "PERIODO FACTURADO"), item(510, 500, "01/11/2026"), item(563, 500, "30/11/2026"),
+      item(50, 470, "MONTO FACTURADO A PAGAR (PERIODO ANTERIOR)"), item(327, 470, "20.000"),
+      tableHeader(440),
+      item(105, 420, "04/11/26"), item(143, 420, "123456789011 PAGO TARJETA"), item(565, 420, "-20.000"),
+      item(260, 400, "TOTAL PAT A LA CUENTA"),
+      ...purchase(380),
+      item(225, 360, "4.INFORMACION COMPRAS EN CUOTAS EN PERIODO"),
+      ...purchase(340),
+      item(47, 300, "MONTO TOTAL FACTURADO A PAGAR ( A + B + C + D + E + F + G )"), item(325, 300, "15.000"),
+      item(50, 100, "DOLARES-PREMIO"),
+    ], [
+      item(180, 730, "ESTADO DE CUENTA INTERNACIONAL DE TARJETA DE CREDITO"),
+      tableHeader(440), ...purchase(380),
+    ]]);
+    expect(source.canParse(input)).toBe(true);
+    const { statement } = parseAndReconcile(source, input);
+    expect(statement.transactions).toMatchObject([
+      { direction: "credit", amount: 20_000, rawDescription: "PAGO TARJETA" },
+      { direction: "debit", amount: 15_000, installment: { currentInstallment: 2, totalInstallments: 3 } },
+    ]);
+  });
+});
 
 function buildSyntheticPdfBytes(
   lines: Array<{ x: number; y: number; text: string }>,

@@ -15,6 +15,7 @@ import {
   resolveMasterKeyPath,
   writePrivateFile,
 } from "../core/crypto.js";
+import { isBancoBiceStatementFilename } from "../parsers/banco-bice-pdf.js";
 import type { EmailSyncConfig } from "./config.js";
 
 export interface PdfAttachmentPart {
@@ -48,9 +49,9 @@ export interface EmailSearchOptions {
   since?: string; // ISO YYYY-MM-DD
   mailbox?: string;
   limit?: number;
-  /** Optional substring/regex filename filter (overrides default Banco Falabella filter). */
+  /** Optional substring/regex filename filter (overrides the default bank statement filter). */
   filenameFilter?: string;
-  /** Disable the built-in Banco Falabella filename filter and consider all PDF attachments. */
+  /** Disable the built-in bank statement filter and consider all PDF attachments. */
   allPdfs?: boolean;
 }
 
@@ -139,6 +140,17 @@ export function matchesAttachmentFilter(
         .toLowerCase()
         .includes(options.filenameFilter.toLowerCase());
     }
+  }
+  const filename = part.filename.toLowerCase();
+  const sender = msg.sender.trim().toLowerCase();
+  const subject = msg.subject.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+  const isEdwardsFilename = /^(cartolacuentacorrientenacionalmensual|eecctarjetavisa)(?:[ _-]+\d+|\s*\(\d+\))?\.pdf$/.test(filename);
+  if (isEdwardsFilename || sender === "enviodigital@bancoedwards.cl") {
+    return isEdwardsFilename && sender === "enviodigital@bancoedwards.cl" &&
+      /cartola cuenta corriente|estado de cuenta tarjeta de credito/.test(subject);
+  }
+  if (sender === "reply@bice.cl") {
+    return subject.includes("tu cartola de cuenta corriente banco bice") && isBancoBiceStatementFilename(filename);
   }
   return isBancoFalabellaStatementFilename(part.filename, msg.subject, msg.sender);
 }

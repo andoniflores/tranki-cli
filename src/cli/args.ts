@@ -144,3 +144,17 @@ export function getBoolFlag(
 ): boolean {
   return flags[key] === true;
 }
+
+export function getIntFlag(
+  flags: ParsedArgs["flags"],
+  key: string,
+): number | undefined {
+  const raw = getStringFlag(flags, key);
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isFinite(parsed) || String(parsed) !== trimmed) {
+    throw new Error(`Invalid integer value for --${key}: "${raw}"`);
+  }
+  return parsed;
+}

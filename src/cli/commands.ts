@@ -1,6 +1,13 @@
 import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, extname, join, resolve } from "node:path";
 import {
+  clearAiConfig,
+  inspectAiConfig,
+  loadAiConfig,
+  resolveAiConfigPath,
+  saveAiConfig,
+} from "../core/ai-config.js";
+import {
   analyzeCuts,
   computeMonthlySummary,
   computeSpendingTrends,
@@ -11,8 +18,12 @@ import {
 } from "../core/analytics.js";
 import { getCategoryLabel, slugifyCategoryKey } from "../core/categories.js";
 import {
-  classifyMerchantsWithAi,
-  readAiConfigFromEnv,
+  DEFAULT_AI_LIMITS,
+  classifyMerchantsWithAiBatched,
+  estimateAiCategorization,
+  getDefaultAiModel,
+  normalizeAiProvider,
+  resolveAiClassifyLimits,
   resolveCategoryByRules,
 } from "../core/categorize.js";
 import {
@@ -44,6 +55,7 @@ import {
 } from "../parsers/index.js";
 import {
   getBoolFlag,
+  getIntFlag,
   getMultiStringFlag,
   getStringFlag,
   type ParsedArgs,
@@ -114,6 +126,7 @@ ${c.bold(isEs ? "COMANDOS PRINCIPALES" : "CORE COMMANDS")}
   ${c.cyan("tranki tx")} [filtros]           ${isEs ? "Listar, dividir (tx split) o excluir movimientos (tx exclude)" : "List, split (tx split), or exclude one-offs (tx exclude)"}
   ${c.cyan("tranki receipts")} [YYYY-MM|id]  ${isEs ? "Buscar boletas en Gmail (Lider/Falabella/Uber Eats) y dividir" : "Match Gmail receipts (Lider/Falabella/Uber Eats) & split items"}
   ${c.cyan("tranki categorize")}             ${isEs ? "Clasificar comercios, crear categorías [n] o excluir [x]" : "Classify merchants, create categories [n], or exclude one-offs [x]"}
+  ${c.cyan("tranki ai")} [setup|status|clear] ${isEs ? "Configurar proveedor/modelo/API key IA (cifrada AES-256-GCM)" : "Configure AI provider/model/API key (AES-256-GCM encrypted)"}
   ${c.cyan("tranki categories")}             ${isEs ? "Listar, crear o eliminar categorías personalizadas" : "List, add, or remove custom categories"}
 
 ${c.bold(isEs ? "PRESUPUESTO, ANÁLISIS Y RECORTES" : "BUDGETS, REPORTS & CUTS")}
@@ -841,6 +854,177 @@ export async function cmdTx(ctx: CliContext, args: ParsedArgs): Promise<void> {
 }
 
 // ============================================================================
+// AI CONFIGURATION (ENCRYPTED AT REST WITH AES-256-GCM)
+// ============================================================================
+
+function formatAiKeyStatus(
+  status: ReturnType<typeof inspectAiConfig>,
+): string {
+  if (status.source === "env") {
+    return status.envKeyVar
+      ? `Configured via env (${status.envKeyVar})`
+      : "Configured via env";
+  }
+  if (status.source === "encrypted_file") {
+    return `Encrypted (AES-256-GCM) in ${status.configPath}`;
+  }
+  return "Not configured";
+}
+
+export async function cmdAi(
+  ctx: CliContext,
+  args: ParsedArgs,
+): Promise<void> {
+  const sub = (args.positionals[1] ?? "status").toLowerCase();
+  const isEs = ctx.locale === "es";
+
+  if (sub === "setup" || sub === "init") {
+    const configPath = resolveAiConfigPath();
+    const existingStatus = inspectAiConfig(configPath, {});
+    const providerFlag = getStringFlag(args.flags, "provider");
+    const modelFlag = getStringFlag(args.flags, "model");
+
+    console.log(
+      renderBanner(
+        isEs ? "Tranki · Configurar IA" : "Tranki · AI Categorization Setup",
+        isEs
+          ? "Tu API key se guarda cifrada con AES-256-GCM (0600) — nunca en texto plano."
+          : "Your API key is encrypted at rest with AES-256-GCM (0600) — never stored in plaintext.",
+      ),
+    );
+
+    const defaultProvider = providerFlag
+      ? normalizeAiProvider(providerFlag)
+      : existingStatus.fileExists
+        ? existingStatus.provider
+        : "google";
+
+    const providerInput = await promptLine(
+      `${isEs ? "Proveedor" : "Provider"} (google / openai / anthropic) [${defaultProvider}]: `,
+    );
+    const provider = normalizeAiProvider(providerInput || defaultProvider);
+
+    const defaultModel =
+      modelFlag?.trim() ||
+      (existingStatus.fileExists && existingStatus.provider === provider
+        ? existingStatus.model
+        : getDefaultAiModel(provider));
+
+    const modelInput = await promptLine(
+      `${isEs ? "Modelo" : "Model"} [${defaultModel}]: `,
+    );
+    const model = modelInput || defaultModel;
+
+    const canKeepExistingKey =
+      existingStatus.hasEncryptedKeyInFile && existingStatus.provider === provider;
+    const keyPrompt = canKeepExistingKey
+      ? `${isEs ? `API key para ${provider} (oculta, Enter para mantener la guardada)` : `API key for ${provider} (hidden, Enter to keep saved)`}: `
+      : `${isEs ? `API key para ${provider} (oculta)` : `API key for ${provider} (hidden)`}: `;
+
+    const enteredKey = (await promptHidden(keyPrompt)).trim();
+    let apiKey = enteredKey;
+    if (!apiKey && canKeepExistingKey) {
+      const loadedFromFile = loadAiConfig(configPath, {});
+      apiKey = loadedFromFile?.apiKey ?? "";
+    }
+    if (!apiKey) {
+      throw new Error(
+        isEs
+          ? "Se requiere una API key para guardar la configuración de IA."
+          : "An API key is required to save AI configuration.",
+      );
+    }
+
+    saveAiConfig({ provider, model, apiKey }, configPath);
+
+    console.log(
+      c.green(
+        `\n✓ Saved AI config (${provider}/${model}) to ${configPath} (0600, API key encrypted with AES-256-GCM).`,
+      ),
+    );
+    console.log(
+      c.dim(
+        isEs
+          ? `Siguiente paso: ejecuta \`tranki categorize --ai --dry-run\` para previsualizar comercios y tokens antes de llamar a la API.`
+          : `Next step: run \`tranki categorize --ai --dry-run\` to preview merchants and estimated tokens before calling the API.`,
+      ),
+    );
+    return;
+  }
+
+  if (sub === "status") {
+    const status = inspectAiConfig();
+    const keyStatus = formatAiKeyStatus(status);
+    const limits = resolveAiClassifyLimits();
+
+    if (ctx.json) {
+      console.log(
+        JSON.stringify(
+          {
+            configured: status.configured,
+            provider: status.provider,
+            model: status.model,
+            source: status.source,
+            keyStatus,
+            configPath: status.configPath,
+            fileExists: status.fileExists,
+            hasEncryptedKeyInFile: status.hasEncryptedKeyInFile,
+            ...(status.envKeyVar ? { envKeyVar: status.envKeyVar } : {}),
+            limits,
+          },
+          null,
+          2,
+        ),
+      );
+      return;
+    }
+
+    console.log(
+      renderSection(
+        isEs ? "Estado de Categorización IA" : "AI Categorization Status",
+      ),
+    );
+    console.log(`  Provider:       ${c.cyan(status.provider)}`);
+    console.log(`  Model:          ${c.cyan(status.model)}`);
+    console.log(
+      `  API Key:        ${
+        status.configured ? c.green(keyStatus) : c.yellow(keyStatus)
+      }`,
+    );
+    console.log(
+      `  Safe Limits:    ${c.dim(`maxMerchants=${limits.maxMerchants}, batchSize=${limits.batchSize}, maxRequests=${limits.maxRequests}, maxOutputTokens=${limits.maxOutputTokens}, delayMs=${limits.delayMs}, timeoutMs=${limits.timeoutMs}`)}`,
+    );
+    if (!status.configured) {
+      console.log(
+        c.dim(
+          `\n  Run \`tranki ai setup\` to store an encrypted key, or set GEMINI_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY.`,
+        ),
+      );
+    }
+    return;
+  }
+
+  if (sub === "clear" || sub === "remove" || sub === "logout") {
+    const configPath = resolveAiConfigPath();
+    const removed = clearAiConfig(configPath);
+    if (ctx.json) {
+      console.log(JSON.stringify({ removed, configPath }, null, 2));
+      return;
+    }
+    console.log(
+      removed
+        ? c.green(`✓ Removed saved AI config (${configPath}).`)
+        : c.dim(`No saved AI config found at ${configPath}.`),
+    );
+    return;
+  }
+
+  throw new Error(
+    `Unknown ai subcommand "${sub}". Use: setup, status, clear`,
+  );
+}
+
+// ============================================================================
 // CATEGORIZATION & RULES
 // ============================================================================
 
@@ -851,16 +1035,26 @@ export async function cmdCategorize(
   const autoMode = getBoolFlag(args.flags, "auto");
   const aiMode = getBoolFlag(args.flags, "ai");
   const allMode = getBoolFlag(args.flags, "all");
+  const dryRun = getBoolFlag(args.flags, "dry-run");
+  const monthRaw = getStringFlag(args.flags, "month");
+  const month = monthRaw ? normalizeMonth(monthRaw) : undefined;
+  const minAmountRaw = getStringFlag(args.flags, "min-amount");
+  const minAmount =
+    minAmountRaw !== undefined
+      ? Math.abs(parseClpAmount(minAmountRaw))
+      : undefined;
 
   const userRules = ctx.db.listRules();
   const candidates = ctx.db.listTransactions({
     uncategorizedOnly: !allMode,
     includeTransfers: false,
     includeSynthetic: false,
+    ...(month ? { month } : {}),
   });
 
-  // Step 1: Apply deterministic rules first
+  // Step 1: Apply deterministic rules first (simulated in-memory when --dry-run)
   let rulesApplied = 0;
+  const ruleMatchedTxIds = new Set<string>();
   for (const tx of candidates) {
     if (allMode && tx.categorySource === "user") continue;
     const match = resolveCategoryByRules({
@@ -870,22 +1064,35 @@ export async function cmdCategorize(
       userRules,
     });
     if (match) {
-      ctx.db.updateTransactionCategory(tx.id, match.categoryKey, match.source);
+      if (!dryRun) {
+        ctx.db.updateTransactionCategory(tx.id, match.categoryKey, match.source);
+      }
+      ruleMatchedTxIds.add(tx.id);
       rulesApplied++;
     }
   }
 
   if (rulesApplied > 0 && !ctx.json) {
     console.log(
-      c.green(`✓ Auto-categorized ${rulesApplied} transaction(s) via rules/catalog.`),
+      dryRun
+        ? c.dim(
+            `[dry-run] Would auto-categorize ${rulesApplied} transaction(s) via rules/catalog.`,
+          )
+        : c.green(
+            `✓ Auto-categorized ${rulesApplied} transaction(s) via rules/catalog.`,
+          ),
     );
   }
 
-  const remaining = ctx.db.listTransactions({
+  const remainingAll = ctx.db.listTransactions({
     uncategorizedOnly: true,
     includeTransfers: false,
     includeSynthetic: false,
+    ...(month ? { month } : {}),
   });
+  const remaining = dryRun
+    ? remainingAll.filter((tx) => !ruleMatchedTxIds.has(tx.id))
+    : remainingAll;
 
   // Group remaining by normalizedMerchant sorted by total CLP
   const grouped = new Map<
@@ -903,45 +1110,289 @@ export async function cmdCategorize(
     cur.count++;
     grouped.set(tx.normalizedMerchant, cur);
   }
-  const sortedMerchants = [...grouped.entries()].sort(
-    (a, b) => b[1].total - a[1].total,
-  );
+  const sortedMerchants = [...grouped.entries()]
+    .filter(([, info]) => (minAmount !== undefined ? info.total >= minAmount : true))
+    .sort((a, b) => b[1].total - a[1].total);
 
-  if (aiMode && sortedMerchants.length > 0) {
-    const aiCfg = readAiConfigFromEnv();
-    if (!aiCfg) {
-      throw new Error(
-        "AI categorization requires AI_API_KEY (or GEMINI_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY) in environment.",
-      );
-    }
+  if (aiMode) {
+    const providerOverride = getStringFlag(args.flags, "provider");
+    const modelOverride = getStringFlag(args.flags, "model");
+    const effectiveEnv: Record<string, string | undefined> = {
+      ...process.env,
+      ...(providerOverride ? { AI_PROVIDER: providerOverride } : {}),
+      ...(modelOverride ? { AI_MODEL: modelOverride } : {}),
+    };
+    const aiConfigPath = resolveAiConfigPath(effectiveEnv);
+
+    const maxMerchantsFlag =
+      getIntFlag(args.flags, "max-merchants") ?? getIntFlag(args.flags, "limit");
+    const limits = resolveAiClassifyLimits(
+      {
+        maxMerchants: maxMerchantsFlag,
+        batchSize: getIntFlag(args.flags, "batch-size"),
+        maxRequests: getIntFlag(args.flags, "max-requests"),
+        maxOutputTokens: getIntFlag(args.flags, "max-tokens"),
+        delayMs: getIntFlag(args.flags, "delay"),
+        timeoutMs: getIntFlag(args.flags, "timeout"),
+      },
+      effectiveEnv,
+    );
+
     const allowedKeys = ctx.db
       .listCategories()
       .filter((cat) => cat.kind !== "transfer")
       .map((cat) => cat.key);
-    const aiResult = await classifyMerchantsWithAi(
-      sortedMerchants.map(([m]) => m),
-      allowedKeys,
-      aiCfg,
-    );
-    let aiCount = 0;
-    for (const [merchant, catKey] of Object.entries(aiResult)) {
-      const updated = ctx.db.updateMerchantCategory(
-        merchant,
-        catKey,
-        "ai_fallback",
-        true,
+    const merchantNames = sortedMerchants.map(([m]) => m);
+
+    if (dryRun) {
+      const status = inspectAiConfig(aiConfigPath, effectiveEnv);
+      const estimate = estimateAiCategorization(
+        merchantNames,
+        allowedKeys,
+        limits,
       );
-      aiCount += updated;
-    }
-    if (ctx.json) {
-      console.log(JSON.stringify({ rulesApplied, aiCategorized: aiCount, aiResult }, null, 2));
+      const sampleTop = sortedMerchants
+        .slice(0, Math.min(15, estimate.merchantsToSend))
+        .map(([merchant, info]) => ({
+          merchant,
+          txCount: info.count,
+          totalClp: info.total,
+          sampleDesc: info.sampleDesc,
+        }));
+
+      if (ctx.json) {
+        console.log(
+          JSON.stringify(
+            {
+              dryRun: true,
+              rulesWouldApply: rulesApplied,
+              provider: status.provider,
+              model: status.model,
+              keyStatus: formatAiKeyStatus(status),
+              configured: status.configured,
+              filters: {
+                ...(month ? { month } : {}),
+                ...(minAmount !== undefined ? { minAmount } : {}),
+              },
+              limits,
+              estimate,
+              sampleMerchants: sampleTop,
+            },
+            null,
+            2,
+          ),
+        );
+        return;
+      }
+
+      console.log(renderSection("AI Categorization Dry-Run (No API Calls)"));
+      console.log(
+        `  Provider / Model:   ${c.cyan(`${status.provider} / ${status.model}`)}`,
+      );
+      console.log(
+        `  API Key:            ${status.configured ? c.green(formatAiKeyStatus(status)) : c.yellow(formatAiKeyStatus(status))}`,
+      );
+      if (month || minAmount !== undefined) {
+        const filterParts: string[] = [];
+        if (month) filterParts.push(`month=${month}`);
+        if (minAmount !== undefined) {
+          filterParts.push(`minAmount>=${fmt(minAmount, ctx.locale)}`);
+        }
+        console.log(`  Filters:            ${c.dim(filterParts.join(", "))}`);
+      }
+      console.log(
+        `  Unique Merchants:   ${c.bold(String(estimate.totalUniqueMerchants))} uncategorized matching filters`,
+      );
+      console.log(
+        `  Merchants To Send:  ${c.boldCyan(String(estimate.merchantsToSend))}${estimate.merchantsSkipped > 0 ? c.dim(` (${estimate.merchantsSkipped} skipped due to limits)`) : ""}`,
+      );
+      console.log(
+        `  Planned Requests:   ${c.bold(String(estimate.plannedRequests))} request(s) across ${estimate.plannedBatches} batch(es) ${c.dim(`(batchSize=${limits.batchSize}, maxRequests=${limits.maxRequests}, maxOutputTokens=${limits.maxOutputTokens})`)}`,
+      );
+      console.log(
+        `  Estimated Tokens:   ~${c.bold(String(estimate.estimatedInputTokens))} input · ~${c.bold(String(estimate.estimatedOutputTokens))} output`,
+      );
+
+      if (sampleTop.length > 0) {
+        console.log(renderSection(`Sample Top Merchants to Send (${sampleTop.length})`));
+        console.log(
+          renderTable(
+            [
+              { header: "Merchant", maxWidth: 34 },
+              { header: "Tx", align: "right" },
+              { header: "Total CLP", align: "right" },
+              { header: "Sample Description", maxWidth: 36 },
+            ],
+            sampleTop.map((row) => [
+              row.merchant,
+              String(row.txCount),
+              fmt(row.totalClp, ctx.locale),
+              c.dim(row.sampleDesc),
+            ]),
+          ),
+        );
+      } else {
+        console.log(c.green("\n✓ No uncategorized merchants to send."));
+      }
       return;
     }
-    console.log(
-      c.green(
-        `✓ AI (${aiCfg.provider}/${aiCfg.model}) classified ${Object.keys(aiResult).length} merchant(s) (${aiCount} transactions).`,
-      ),
+
+    if (sortedMerchants.length === 0) {
+      if (ctx.json) {
+        console.log(
+          JSON.stringify(
+            {
+              rulesApplied,
+              requestsMade: 0,
+              batchesCompleted: 0,
+              merchantsSent: 0,
+              merchantsClassified: 0,
+              aiCategorized: 0,
+              transactionsUpdated: 0,
+              remainingMerchants: 0,
+              stoppedReason: "completed",
+              usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+              aiResult: {},
+            },
+            null,
+            2,
+          ),
+        );
+        return;
+      }
+      console.log(c.green("✓ No uncategorized merchants match the current filters."));
+      return;
+    }
+
+    const aiCfg = loadAiConfig(aiConfigPath, effectiveEnv);
+    if (!aiCfg) {
+      throw new Error(
+        "AI categorization is not configured. Run `tranki ai setup` (stores key encrypted with AES-256-GCM) or set AI_API_KEY / GEMINI_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY.",
+      );
+    }
+
+    let aiTxUpdated = 0;
+    const result = await classifyMerchantsWithAiBatched(
+      merchantNames,
+      allowedKeys,
+      aiCfg,
+      limits,
+      {
+        onBatchStart: ({ batchIndex, totalBatches, merchants }) => {
+          if (!ctx.json) {
+            console.log(
+              c.dim(
+                `  → Batch ${batchIndex + 1}/${totalBatches}: sending ${merchants.length} merchant(s) to ${aiCfg.provider}/${aiCfg.model}...`,
+              ),
+            );
+          }
+        },
+        onBatchComplete: (batchResult) => {
+          let batchTxUpdated = 0;
+          for (const [merchant, catKey] of Object.entries(
+            batchResult.classifications,
+          )) {
+            const updated = ctx.db.updateMerchantCategory(
+              merchant,
+              catKey,
+              "ai_fallback",
+              true,
+            );
+            batchTxUpdated += updated;
+          }
+          aiTxUpdated += batchTxUpdated;
+          if (!ctx.json) {
+            const classifiedCount = Object.keys(
+              batchResult.classifications,
+            ).length;
+            console.log(
+              c.green(
+                `  ✓ Batch ${batchResult.batchIndex + 1}/${batchResult.totalBatches}: saved ${classifiedCount} merchant(s) (${batchTxUpdated} tx) · tokens: ${batchResult.usage.inputTokens} in / ${batchResult.usage.outputTokens} out`,
+              ),
+            );
+          }
+        },
+      },
     );
+
+    const remainingAfterTxs = ctx.db.listTransactions({
+      uncategorizedOnly: true,
+      includeTransfers: false,
+      includeSynthetic: false,
+      ...(month ? { month } : {}),
+    });
+    const remainingAfterByMerchant = new Map<string, number>();
+    for (const tx of remainingAfterTxs) {
+      remainingAfterByMerchant.set(
+        tx.normalizedMerchant,
+        (remainingAfterByMerchant.get(tx.normalizedMerchant) ?? 0) + tx.amount,
+      );
+    }
+    const remainingMerchantsAfter = [...remainingAfterByMerchant.values()].filter(
+      (total) => (minAmount !== undefined ? total >= minAmount : true),
+    ).length;
+
+    if (ctx.json) {
+      console.log(
+        JSON.stringify(
+          {
+            rulesApplied,
+            provider: aiCfg.provider,
+            model: aiCfg.model,
+            source: aiCfg.source,
+            limits,
+            stoppedReason: result.stoppedReason,
+            ...(result.rateLimitMessage
+              ? { rateLimitMessage: result.rateLimitMessage }
+              : {}),
+            requestsMade: result.requestsMade,
+            batchesCompleted: result.batchesCompleted,
+            merchantsSent: result.merchantsSent,
+            merchantsClassified: result.merchantsClassified,
+            aiCategorized: aiTxUpdated,
+            transactionsUpdated: aiTxUpdated,
+            remainingMerchants: remainingMerchantsAfter,
+            usage: result.usage,
+            aiResult: result.classifications,
+          },
+          null,
+          2,
+        ),
+      );
+      return;
+    }
+
+    if (result.stoppedReason === "rate_limited") {
+      console.log(
+        c.yellow(
+          `\n⚠ Stopped immediately on HTTP 429 rate limit (${result.rateLimitMessage ?? "rate limited"}). Partial progress from completed batches was saved.`,
+        ),
+      );
+    }
+
+    console.log(renderSection(`AI Categorization Summary (${aiCfg.provider}/${aiCfg.model})`));
+    console.log(
+      `  Merchants Classified:   ${c.green(String(result.merchantsClassified))} / ${result.merchantsSent} sent`,
+    );
+    console.log(
+      `  Transactions Updated:   ${c.green(String(aiTxUpdated))}`,
+    );
+    console.log(
+      `  Remaining Merchants:    ${remainingMerchantsAfter > 0 ? c.yellow(String(remainingMerchantsAfter)) : c.green("0")}`,
+    );
+    console.log(
+      `  Requests Made:          ${result.requestsMade} (${result.batchesCompleted} batch(es) completed, status=${result.stoppedReason})`,
+    );
+    console.log(
+      `  Token Usage:            ${result.usage.inputTokens} input · ${result.usage.outputTokens} output · ${result.usage.totalTokens} total`,
+    );
+    if (remainingMerchantsAfter > 0) {
+      console.log(
+        c.dim(
+          `\n  Tip: Run \`tranki categorize --ai\` again (or increase --max-requests / --limit, default=${DEFAULT_AI_LIMITS.maxRequests} req / ${DEFAULT_AI_LIMITS.maxMerchants} merchants) to classify remaining merchants.`,
+        ),
+      );
+    }
     return;
   }
 

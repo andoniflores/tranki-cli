@@ -4,6 +4,7 @@ import { getBoolFlag, getStringFlag, parseArgv } from "./args.js";
 import {
   cmdAccounts,
   cmdAdd,
+  cmdAi,
   cmdBudget,
   cmdCategories,
   cmdCategorize,
@@ -98,6 +99,9 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       case "categorize":
       case "cat":
         await cmdCategorize(ctx, args);
+        break;
+      case "ai":
+        await cmdAi(ctx, args);
         break;
       case "categories":
       case "cats":

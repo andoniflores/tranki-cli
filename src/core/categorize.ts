@@ -274,45 +274,612 @@ export function resolveCategoryByRules(input: {
 
 export type AiProviderName = "google" | "openai" | "anthropic";
 
+export const DEFAULT_AI_MODELS: Readonly<Record<AiProviderName, string>> = {
+  google: "gemini-3.5-flash-lite",
+  openai: "gpt-4o-mini",
+  anthropic: "claude-3-5-haiku-latest",
+};
+
+export function getDefaultAiModel(provider: AiProviderName): string {
+  return DEFAULT_AI_MODELS[provider];
+}
+
+export function normalizeAiProvider(raw: string): AiProviderName {
+  const normalized = raw.trim().toLowerCase();
+  if (
+    normalized === "google" ||
+    normalized === "openai" ||
+    normalized === "anthropic"
+  ) {
+    return normalized;
+  }
+  throw new Error(
+    `Unsupported AI_PROVIDER: "${raw}". Use "google", "openai", or "anthropic".`,
+  );
+}
+
 export interface AiClassifierConfig {
   provider: AiProviderName;
   model: string;
   apiKey: string;
 }
 
+export interface AiClassifyLimits {
+  maxMerchants: number;
+  batchSize: number;
+  maxRequests: number;
+  maxOutputTokens: number;
+  delayMs: number;
+  timeoutMs: number;
+}
+
+export const DEFAULT_AI_LIMITS: Readonly<AiClassifyLimits> = {
+  maxMerchants: 60,
+  batchSize: 50,
+  maxRequests: 1,
+  maxOutputTokens: 2048,
+  delayMs: 1000,
+  timeoutMs: 30_000,
+};
+
+function parseEnvInt(
+  env: Record<string, string | undefined>,
+  key: string,
+  minValue: number,
+): number | undefined {
+  const raw = env[key]?.trim();
+  if (!raw) return undefined;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || String(parsed) !== raw || parsed < minValue) {
+    throw new Error(
+      `Invalid ${key}="${raw}". Expected an integer >= ${minValue}.`,
+    );
+  }
+  return parsed;
+}
+
+function validateLimitInt(name: string, value: number, minValue: number): number {
+  if (!Number.isFinite(value) || !Number.isInteger(value) || value < minValue) {
+    throw new Error(
+      `Invalid ${name}=${value}. Expected an integer >= ${minValue}.`,
+    );
+  }
+  return value;
+}
+
+export function readAiLimitsFromEnv(
+  env: Record<string, string | undefined> = process.env,
+): AiClassifyLimits {
+  return {
+    maxMerchants:
+      parseEnvInt(env, "AI_MAX_MERCHANTS", 1) ?? DEFAULT_AI_LIMITS.maxMerchants,
+    batchSize:
+      parseEnvInt(env, "AI_BATCH_SIZE", 1) ?? DEFAULT_AI_LIMITS.batchSize,
+    maxRequests:
+      parseEnvInt(env, "AI_MAX_REQUESTS", 1) ?? DEFAULT_AI_LIMITS.maxRequests,
+    maxOutputTokens:
+      parseEnvInt(env, "AI_MAX_OUTPUT_TOKENS", 1) ??
+      DEFAULT_AI_LIMITS.maxOutputTokens,
+    delayMs: parseEnvInt(env, "AI_DELAY_MS", 0) ?? DEFAULT_AI_LIMITS.delayMs,
+    timeoutMs:
+      parseEnvInt(env, "AI_TIMEOUT_MS", 1) ?? DEFAULT_AI_LIMITS.timeoutMs,
+  };
+}
+
+export function normalizeAiClassifyLimits(
+  limits: Partial<AiClassifyLimits> = {},
+): AiClassifyLimits {
+  return {
+    maxMerchants: validateLimitInt(
+      "maxMerchants",
+      limits.maxMerchants ?? DEFAULT_AI_LIMITS.maxMerchants,
+      1,
+    ),
+    batchSize: validateLimitInt(
+      "batchSize",
+      limits.batchSize ?? DEFAULT_AI_LIMITS.batchSize,
+      1,
+    ),
+    maxRequests: validateLimitInt(
+      "maxRequests",
+      limits.maxRequests ?? DEFAULT_AI_LIMITS.maxRequests,
+      1,
+    ),
+    maxOutputTokens: validateLimitInt(
+      "maxOutputTokens",
+      limits.maxOutputTokens ?? DEFAULT_AI_LIMITS.maxOutputTokens,
+      1,
+    ),
+    delayMs: validateLimitInt(
+      "delayMs",
+      limits.delayMs ?? DEFAULT_AI_LIMITS.delayMs,
+      0,
+    ),
+    timeoutMs: validateLimitInt(
+      "timeoutMs",
+      limits.timeoutMs ?? DEFAULT_AI_LIMITS.timeoutMs,
+      1,
+    ),
+  };
+}
+
+export function resolveAiClassifyLimits(
+  overrides: Partial<AiClassifyLimits> = {},
+  env: Record<string, string | undefined> = process.env,
+): AiClassifyLimits {
+  const fromEnv = readAiLimitsFromEnv(env);
+  return normalizeAiClassifyLimits({
+    maxMerchants: overrides.maxMerchants ?? fromEnv.maxMerchants,
+    batchSize: overrides.batchSize ?? fromEnv.batchSize,
+    maxRequests: overrides.maxRequests ?? fromEnv.maxRequests,
+    maxOutputTokens: overrides.maxOutputTokens ?? fromEnv.maxOutputTokens,
+    delayMs: overrides.delayMs ?? fromEnv.delayMs,
+    timeoutMs: overrides.timeoutMs ?? fromEnv.timeoutMs,
+  });
+}
+
 export function readAiConfigFromEnv(
   env: Record<string, string | undefined> = process.env,
 ): AiClassifierConfig | undefined {
-  const rawProvider = (env.AI_PROVIDER ?? "google").toLowerCase();
-  if (
-    rawProvider !== "google" &&
-    rawProvider !== "openai" &&
-    rawProvider !== "anthropic"
-  ) {
-    throw new Error(`Unsupported AI_PROVIDER: "${rawProvider}"`);
-  }
+  const provider = normalizeAiProvider(env.AI_PROVIDER ?? "google");
 
   const apiKey =
-    env.AI_API_KEY ??
-    (rawProvider === "google"
-      ? env.GEMINI_API_KEY ?? env.GOOGLE_GENERATIVE_AI_API_KEY
-      : rawProvider === "openai"
-        ? env.OPENAI_API_KEY
-        : env.ANTHROPIC_API_KEY);
+    env.AI_API_KEY?.trim() ||
+    (provider === "google"
+      ? env.GEMINI_API_KEY?.trim() || env.GOOGLE_GENERATIVE_AI_API_KEY?.trim()
+      : provider === "openai"
+        ? env.OPENAI_API_KEY?.trim()
+        : env.ANTHROPIC_API_KEY?.trim());
 
   if (!apiKey) return undefined;
 
-  const defaultModel =
-    rawProvider === "google"
-      ? "gemini-2.5-flash"
-      : rawProvider === "openai"
-        ? "gpt-4o-mini"
-        : "claude-3-5-haiku-latest";
+  return {
+    provider,
+    model: env.AI_MODEL?.trim() || getDefaultAiModel(provider),
+    apiKey,
+  };
+}
+
+export interface AiCategorizationEstimate {
+  totalUniqueMerchants: number;
+  merchantsToSend: number;
+  merchantsSkipped: number;
+  plannedBatches: number;
+  plannedRequests: number;
+  estimatedInputTokens: number;
+  estimatedOutputTokens: number;
+}
+
+export interface AiTokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+}
+
+export interface AiBatchResult {
+  batchIndex: number;
+  totalBatches: number;
+  merchantsSent: string[];
+  classifications: Record<string, string>;
+  usage: AiTokenUsage;
+}
+
+export interface AiClassifyHooks {
+  onBatchStart?: (info: {
+    batchIndex: number;
+    totalBatches: number;
+    merchants: string[];
+  }) => void | Promise<void>;
+  onBatchComplete?: (batchResult: AiBatchResult) => void | Promise<void>;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+export type AiStoppedReason = "completed" | "max_requests" | "rate_limited";
+
+export interface AiBatchedClassifyResult {
+  classifications: Record<string, string>;
+  requestsMade: number;
+  batchesCompleted: number;
+  merchantsSent: number;
+  merchantsClassified: number;
+  merchantsSkipped: number;
+  stoppedReason: AiStoppedReason;
+  rateLimitMessage?: string;
+  usage: AiTokenUsage;
+}
+
+function buildClassifyPrompt(
+  merchants: readonly string[],
+  allowedCategoryKeys: readonly string[],
+): string {
+  return [
+    "Classify each Chilean bank merchant description into exactly ONE category key from the allowed list.",
+    `Allowed category keys: ${allowedCategoryKeys.join(", ")}`,
+    "Return ONLY a valid JSON object mapping each exact merchant string to its category key (no markdown, no explanation).",
+    "Merchants:",
+    JSON.stringify(merchants),
+  ].join("\n");
+}
+
+function chunkMerchants(
+  merchants: readonly string[],
+  batchSize: number,
+): string[][] {
+  const batches: string[][] = [];
+  for (let i = 0; i < merchants.length; i += batchSize) {
+    batches.push(merchants.slice(i, i + batchSize));
+  }
+  return batches;
+}
+
+function estimateTokensFromChars(chars: number): number {
+  if (chars <= 0) return 0;
+  return Math.ceil(chars / 4);
+}
+
+/**
+ * Computes exact batch plan and token estimates without calling any external API.
+ */
+export function estimateAiCategorization(
+  merchants: readonly string[],
+  allowedCategoryKeys: readonly string[],
+  limits: Partial<AiClassifyLimits> = {},
+): AiCategorizationEstimate {
+  const lim = normalizeAiClassifyLimits(limits);
+  const unique = [...new Set(merchants)];
+  const totalUniqueMerchants = unique.length;
+
+  if (totalUniqueMerchants === 0) {
+    return {
+      totalUniqueMerchants: 0,
+      merchantsToSend: 0,
+      merchantsSkipped: 0,
+      plannedBatches: 0,
+      plannedRequests: 0,
+      estimatedInputTokens: 0,
+      estimatedOutputTokens: 0,
+    };
+  }
+
+  const maxDeliverable = Math.min(
+    totalUniqueMerchants,
+    lim.maxMerchants,
+    lim.batchSize * lim.maxRequests,
+  );
+  const toSend = unique.slice(0, maxDeliverable);
+  const batches = chunkMerchants(toSend, lim.batchSize);
+
+  const avgCategoryLen =
+    allowedCategoryKeys.length > 0
+      ? allowedCategoryKeys.reduce((acc, k) => acc + k.length, 0) /
+        allowedCategoryKeys.length
+      : 10;
+
+  let estimatedInputTokens = 0;
+  let estimatedOutputTokens = 0;
+
+  for (const batch of batches) {
+    const prompt = buildClassifyPrompt(batch, allowedCategoryKeys);
+    estimatedInputTokens += estimateTokensFromChars(prompt.length);
+
+    // Approximate JSON response size: {"MERCHANT":"category",...}
+    const outputChars =
+      2 +
+      batch.reduce(
+        (acc, m) => acc + JSON.stringify(m).length + Math.ceil(avgCategoryLen) + 5,
+        0,
+      );
+    estimatedOutputTokens += Math.min(
+      lim.maxOutputTokens,
+      estimateTokensFromChars(outputChars),
+    );
+  }
 
   return {
-    provider: rawProvider,
-    model: env.AI_MODEL ?? defaultModel,
-    apiKey,
+    totalUniqueMerchants,
+    merchantsToSend: toSend.length,
+    merchantsSkipped: totalUniqueMerchants - toSend.length,
+    plannedBatches: batches.length,
+    plannedRequests: batches.length,
+    estimatedInputTokens,
+    estimatedOutputTokens,
+  };
+}
+
+interface ProviderCallSuccess {
+  ok: true;
+  rawText: string;
+  usage: AiTokenUsage;
+}
+
+interface ProviderCallRateLimited {
+  ok: false;
+  rateLimited: true;
+  message: string;
+}
+
+type ProviderCallResult = ProviderCallSuccess | ProviderCallRateLimited;
+
+async function callAiProviderBatch(
+  prompt: string,
+  config: AiClassifierConfig,
+  limits: AiClassifyLimits,
+): Promise<ProviderCallResult> {
+  const signal = AbortSignal.timeout(limits.timeoutMs);
+
+  if (config.provider === "google") {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(config.model)}:generateContent`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": config.apiKey,
+      },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: prompt }] }],
+        generationConfig: {
+          responseMimeType: "application/json",
+          temperature: 0,
+          maxOutputTokens: limits.maxOutputTokens,
+        },
+      }),
+      signal,
+    });
+    if (res.status === 429) {
+      const body = await res.text().catch(() => "");
+      return {
+        ok: false,
+        rateLimited: true,
+        message: `Gemini API rate limited (429)${body ? `: ${body.slice(0, 300)}` : ""}`,
+      };
+    }
+    if (!res.ok) {
+      throw new Error(`Gemini API error (${res.status}): ${await res.text()}`);
+    }
+    const json = (await res.json()) as {
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      usageMetadata?: {
+        promptTokenCount?: number;
+        candidatesTokenCount?: number;
+        totalTokenCount?: number;
+      };
+    };
+    const inputTokens = json.usageMetadata?.promptTokenCount ?? 0;
+    const outputTokens = json.usageMetadata?.candidatesTokenCount ?? 0;
+    const totalTokens =
+      json.usageMetadata?.totalTokenCount ?? inputTokens + outputTokens;
+    return {
+      ok: true,
+      rawText: json.candidates?.[0]?.content?.parts?.[0]?.text ?? "{}",
+      usage: { inputTokens, outputTokens, totalTokens },
+    };
+  }
+
+  if (config.provider === "openai") {
+    const res = await fetch("https://api.openai.com/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${config.apiKey}`,
+      },
+      body: JSON.stringify({
+        model: config.model,
+        temperature: 0,
+        max_tokens: limits.maxOutputTokens,
+        response_format: { type: "json_object" },
+        messages: [{ role: "user", content: prompt }],
+      }),
+      signal,
+    });
+    if (res.status === 429) {
+      const body = await res.text().catch(() => "");
+      return {
+        ok: false,
+        rateLimited: true,
+        message: `OpenAI API rate limited (429)${body ? `: ${body.slice(0, 300)}` : ""}`,
+      };
+    }
+    if (!res.ok) {
+      throw new Error(`OpenAI API error (${res.status}): ${await res.text()}`);
+    }
+    const json = (await res.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+      usage?: {
+        prompt_tokens?: number;
+        completion_tokens?: number;
+        total_tokens?: number;
+      };
+    };
+    const inputTokens = json.usage?.prompt_tokens ?? 0;
+    const outputTokens = json.usage?.completion_tokens ?? 0;
+    const totalTokens =
+      json.usage?.total_tokens ?? inputTokens + outputTokens;
+    return {
+      ok: true,
+      rawText: json.choices?.[0]?.message?.content ?? "{}",
+      usage: { inputTokens, outputTokens, totalTokens },
+    };
+  }
+
+  const res = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-api-key": config.apiKey,
+      "anthropic-version": "2023-06-01",
+    },
+    body: JSON.stringify({
+      model: config.model,
+      max_tokens: limits.maxOutputTokens,
+      temperature: 0,
+      messages: [{ role: "user", content: prompt }],
+    }),
+    signal,
+  });
+  if (res.status === 429) {
+    const body = await res.text().catch(() => "");
+    return {
+      ok: false,
+      rateLimited: true,
+      message: `Anthropic API rate limited (429)${body ? `: ${body.slice(0, 300)}` : ""}`,
+    };
+  }
+  if (!res.ok) {
+    throw new Error(`Anthropic API error (${res.status}): ${await res.text()}`);
+  }
+  const json = (await res.json()) as {
+    content?: Array<{ text?: string }>;
+    usage?: {
+      input_tokens?: number;
+      output_tokens?: number;
+    };
+  };
+  const inputTokens = json.usage?.input_tokens ?? 0;
+  const outputTokens = json.usage?.output_tokens ?? 0;
+  return {
+    ok: true,
+    rawText: json.content?.[0]?.text ?? "{}",
+    usage: {
+      inputTokens,
+      outputTokens,
+      totalTokens: inputTokens + outputTokens,
+    },
+  };
+}
+
+function parseAiClassificationJson(
+  rawText: string,
+  batchMerchants: readonly string[],
+  allowedSet: ReadonlySet<string>,
+): Record<string, string> {
+  const cleaned = rawText
+    .replace(/^```json\s*/i, "")
+    .replace(/^```\s*/i, "")
+    .replace(/```\s*$/, "")
+    .trim();
+
+  const parsed = JSON.parse(cleaned) as Record<string, unknown>;
+  const out: Record<string, string> = {};
+  for (const merchant of batchMerchants) {
+    const val = parsed[merchant];
+    if (typeof val === "string" && allowedSet.has(val)) {
+      out[merchant] = val;
+    }
+  }
+  return out;
+}
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Safe batched AI classification with hard request/token limits, request pacing,
+ * timeout enforcement, token accounting, per-batch persistence hooks, and immediate
+ * stop on HTTP 429 (no retry loop).
+ */
+export async function classifyMerchantsWithAiBatched(
+  merchants: readonly string[],
+  allowedCategoryKeys: readonly string[],
+  config: AiClassifierConfig,
+  limits: Partial<AiClassifyLimits> = {},
+  hooks: AiClassifyHooks = {},
+): Promise<AiBatchedClassifyResult> {
+  const lim = normalizeAiClassifyLimits(limits);
+  const unique = [...new Set(merchants)];
+  const totalUnique = unique.length;
+
+  if (totalUnique === 0) {
+    return {
+      classifications: {},
+      requestsMade: 0,
+      batchesCompleted: 0,
+      merchantsSent: 0,
+      merchantsClassified: 0,
+      merchantsSkipped: 0,
+      stoppedReason: "completed",
+      usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+    };
+  }
+
+  const cappedByMerchants = Math.min(totalUnique, lim.maxMerchants);
+  const maxDeliverable = Math.min(
+    cappedByMerchants,
+    lim.batchSize * lim.maxRequests,
+  );
+  const toSend = unique.slice(0, maxDeliverable);
+  const batches = chunkMerchants(toSend, lim.batchSize);
+  const allowedSet = new Set(allowedCategoryKeys);
+  const sleepFn = hooks.sleep ?? defaultSleep;
+
+  const classifications: Record<string, string> = {};
+  const usage: AiTokenUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+  let requestsMade = 0;
+  let batchesCompleted = 0;
+  let merchantsSent = 0;
+  let rateLimited = false;
+  let rateLimitMessage: string | undefined;
+
+  for (let i = 0; i < batches.length; i++) {
+    const batch = batches[i]!;
+    if (i > 0 && lim.delayMs > 0) {
+      await sleepFn(lim.delayMs);
+    }
+
+    await hooks.onBatchStart?.({
+      batchIndex: i,
+      totalBatches: batches.length,
+      merchants: batch,
+    });
+
+    const prompt = buildClassifyPrompt(batch, allowedCategoryKeys);
+    requestsMade++;
+    const response = await callAiProviderBatch(prompt, config, lim);
+
+    if (!response.ok) {
+      rateLimited = true;
+      rateLimitMessage = response.message;
+      break;
+    }
+
+    const batchClassifications = parseAiClassificationJson(
+      response.rawText,
+      batch,
+      allowedSet,
+    );
+
+    Object.assign(classifications, batchClassifications);
+    usage.inputTokens += response.usage.inputTokens;
+    usage.outputTokens += response.usage.outputTokens;
+    usage.totalTokens += response.usage.totalTokens;
+    batchesCompleted++;
+    merchantsSent += batch.length;
+
+    await hooks.onBatchComplete?.({
+      batchIndex: i,
+      totalBatches: batches.length,
+      merchantsSent: batch,
+      classifications: batchClassifications,
+      usage: response.usage,
+    });
+  }
+
+  const stoppedReason: AiStoppedReason = rateLimited
+    ? "rate_limited"
+    : cappedByMerchants > lim.batchSize * lim.maxRequests
+      ? "max_requests"
+      : "completed";
+
+  return {
+    classifications,
+    requestsMade,
+    batchesCompleted,
+    merchantsSent,
+    merchantsClassified: Object.keys(classifications).length,
+    merchantsSkipped: totalUnique - merchantsSent,
+    stoppedReason,
+    ...(rateLimitMessage ? { rateLimitMessage } : {}),
+    usage,
   };
 }
 
@@ -325,98 +892,21 @@ export async function classifyMerchantsWithAi(
   allowedCategoryKeys: string[],
   config: AiClassifierConfig,
 ): Promise<Record<string, string>> {
-  const unique = [...new Set(merchants)].slice(0, 60);
-  if (unique.length === 0) return {};
-
-  const prompt = [
-    "Classify each Chilean bank merchant description into exactly ONE category key from the allowed list.",
-    `Allowed category keys: ${allowedCategoryKeys.join(", ")}`,
-    'Return ONLY a valid JSON object mapping each exact merchant string to its category key (no markdown, no explanation).',
-    "Merchants:",
-    JSON.stringify(unique),
-  ].join("\n");
-
-  let rawText = "";
-
-  if (config.provider === "google") {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(config.model)}:generateContent`;
-    const res = await fetch(url, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": config.apiKey,
-      },
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: prompt }] }],
-        generationConfig: { responseMimeType: "application/json", temperature: 0 },
-      }),
-    });
-    if (!res.ok) {
-      throw new Error(`Gemini API error (${res.status}): ${await res.text()}`);
-    }
-    const json = (await res.json()) as {
-      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-    };
-    rawText = json.candidates?.[0]?.content?.parts?.[0]?.text ?? "{}";
-  } else if (config.provider === "openai") {
-    const res = await fetch("https://api.openai.com/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${config.apiKey}`,
-      },
-      body: JSON.stringify({
-        model: config.model,
-        temperature: 0,
-        response_format: { type: "json_object" },
-        messages: [{ role: "user", content: prompt }],
-      }),
-    });
-    if (!res.ok) {
-      throw new Error(`OpenAI API error (${res.status}): ${await res.text()}`);
-    }
-    const json = (await res.json()) as {
-      choices?: Array<{ message?: { content?: string } }>;
-    };
-    rawText = json.choices?.[0]?.message?.content ?? "{}";
-  } else {
-    const res = await fetch("https://api.anthropic.com/v1/messages", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-api-key": config.apiKey,
-        "anthropic-version": "2023-06-01",
-      },
-      body: JSON.stringify({
-        model: config.model,
-        max_tokens: 1024,
-        temperature: 0,
-        messages: [{ role: "user", content: prompt }],
-      }),
-    });
-    if (!res.ok) {
-      throw new Error(`Anthropic API error (${res.status}): ${await res.text()}`);
-    }
-    const json = (await res.json()) as {
-      content?: Array<{ text?: string }>;
-    };
-    rawText = json.content?.[0]?.text ?? "{}";
+  const result = await classifyMerchantsWithAiBatched(
+    merchants,
+    allowedCategoryKeys,
+    config,
+    {
+      maxMerchants: 60,
+      batchSize: 60,
+      maxRequests: 1,
+      maxOutputTokens: DEFAULT_AI_LIMITS.maxOutputTokens,
+      delayMs: 0,
+      timeoutMs: DEFAULT_AI_LIMITS.timeoutMs,
+    },
+  );
+  if (result.stoppedReason === "rate_limited") {
+    throw new Error(result.rateLimitMessage ?? "AI provider rate limited (429)");
   }
-
-  const cleaned = rawText
-    .replace(/^```json\s*/i, "")
-    .replace(/^```\s*/i, "")
-    .replace(/```\s*$/, "")
-    .trim();
-
-  const parsed = JSON.parse(cleaned) as Record<string, unknown>;
-  const allowedSet = new Set(allowedCategoryKeys);
-  const out: Record<string, string> = {};
-  for (const merchant of unique) {
-    const val = parsed[merchant];
-    if (typeof val === "string" && allowedSet.has(val)) {
-      out[merchant] = val;
-    }
-  }
-  return out;
+  return result.classifications;
 }

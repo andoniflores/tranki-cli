@@ -90,8 +90,14 @@ Pull all historical and new Banco Falabella PDF statements directly from Gmail (
    tranki categories add "Amoblado Casa"
    tranki tx exclude <txId1> <txId2> --reason "Mudanza / Regalo familiar"
    tranki tx --excluded
-   # Optional LLM batch classification for remaining unknowns:
-   GEMINI_API_KEY=... tranki categorize --ai
+   # Optional LLM batch classification for remaining unknowns (encrypted key + safe limits):
+   tranki ai setup          # Saves provider/model/API key encrypted (AES-256-GCM, 0600) in ~/.tranki/ai-config.json
+   tranki ai status         # Inspect configured provider, model, key source (never prints key)
+   tranki ai clear          # Remove saved AI config
+   tranki categorize --ai --dry-run
+   tranki categorize --ai --month 2026-11 --min-amount 10k --limit 60 --batch-size 50 --max-requests 1 --max-tokens 2048 --delay 1000 --timeout 30000
+   # Or override provider/model/key via env or flags (default Google model: gemini-3.5-flash-lite):
+   GEMINI_API_KEY=... tranki categorize --ai --provider google --model gemini-3.5-flash-lite
    ```
 4. **Split broad merchants (Lider, Falabella, Uber Eats, Jumbo, Sodimac) using your Gmail boletas/receipts**:
    ```bash
@@ -138,7 +144,10 @@ Pull all historical and new Banco Falabella PDF statements directly from Gmail (
   - Downloaded statement PDFs in `~/.tranki/statements/` are encrypted at rest (`.pdf.enc`, `0600`) and decrypted only in memory when needed.
   - Gmail receipt/boleta PDFs are parsed strictly in memory and never saved unencrypted to disk.
   - Bank PDF passwords are used in memory only and are never saved.
-- **Safe optional AI categorization**: When you explicitly pass `--ai`, API keys are sent only via HTTP headers (never in URLs) and only deduplicated merchant names (never balances, account numbers, or raw statements) are sent.
+- **Safe optional AI categorization**:
+  - Save your AI provider (`google` default `gemini-3.5-flash-lite`, `openai`, or `anthropic`) via `tranki ai setup` — the API key is encrypted at rest with AES-256-GCM (`~/.tranki/ai-config.json`, `0600`, never stored in plaintext) and can be overridden anytime via environment variables (`AI_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_GENERATIVE_AI_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`).
+  - When you explicitly pass `--ai`, API keys are sent only via HTTP headers (e.g. `x-goog-api-key`, never in URLs) and only deduplicated merchant names (never balances, account numbers, or raw statements) are sent.
+  - Built-in cost & rate-limit guardrails: preview with `--dry-run`, cap merchants (`--limit` / `--max-merchants`, default `60`), batch size (`--batch-size`, default `50`), requests (`--max-requests`, default `1`), output tokens (`--max-tokens`, default `2048`), request pacing (`--delay`, default `1000` ms), timeout (`--timeout`, default `30000` ms), and immediate stop on HTTP `429` with per-batch persistence (no retry loop).
 
 ## Development & Tests
 

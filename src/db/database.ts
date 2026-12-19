@@ -47,6 +47,7 @@ export interface TransactionFilter {
   to?: string;
   accountId?: string;
   categoryKey?: string;
+  categorySource?: CategorySource;
   uncategorizedOnly?: boolean;
   cardholderCode?: string;
   memberId?: string;
@@ -856,6 +857,10 @@ export class TrankiDatabase {
     if (filter.categoryKey) {
       where.push("t.category_key = ?");
       params.push(filter.categoryKey);
+    }
+    if (filter.categorySource) {
+      where.push("t.category_source = ?");
+      params.push(filter.categorySource);
     }
     if (filter.uncategorizedOnly) {
       where.push(

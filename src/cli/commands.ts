@@ -36,7 +36,7 @@ import {
 } from "../core/chilean.js";
 import { restrictFilePermissions } from "../core/crypto.js";
 import { detectInternalTransfers } from "../core/transfers.js";
-import type { AccountKind, Locale } from "../core/types.js";
+import type { AccountKind, CategorySource, Locale } from "../core/types.js";
 import {
   DuplicateStatementError,
   TrankiDatabase,
@@ -126,7 +126,7 @@ ${c.bold(isEs ? "COMANDOS PRINCIPALES" : "CORE COMMANDS")}
   ${c.cyan("tranki tx")} [filtros]           ${isEs ? "Listar, dividir (tx split) o excluir movimientos (tx exclude)" : "List, split (tx split), or exclude one-offs (tx exclude)"}
   ${c.cyan("tranki receipts")} [YYYY-MM|id]  ${isEs ? "Buscar boletas en Gmail (Lider/Falabella/Uber Eats) y dividir" : "Match Gmail receipts (Lider/Falabella/Uber Eats) & split items"}
   ${c.cyan("tranki categorize")}             ${isEs ? "Clasificar comercios, crear categorías [n] o excluir [x]" : "Classify merchants, create categories [n], or exclude one-offs [x]"}
-  ${c.cyan("tranki ai")} [setup|status|clear] ${isEs ? "Configurar proveedor/modelo/API key IA (cifrada AES-256-GCM)" : "Configure AI provider/model/API key (AES-256-GCM encrypted)"}
+  ${c.cyan("tranki ai")} [setup|status|review|clear] ${isEs ? "Configurar IA (cifrada) y revisar clasificaciones" : "Configure encrypted AI key & review classifications"}
   ${c.cyan("tranki categories")}             ${isEs ? "Listar, crear o eliminar categorías personalizadas" : "List, add, or remove custom categories"}
 
 ${c.bold(isEs ? "PRESUPUESTO, ANÁLISIS Y RECORTES" : "BUDGETS, REPORTS & CUTS")}
@@ -601,6 +601,28 @@ export async function cmdAdd(ctx: CliContext, args: ParsedArgs): Promise<void> {
 // TRANSACTIONS LIST
 // ============================================================================
 
+function parseCategorySourceFlag(raw: string): CategorySource {
+  const normalized = raw.trim().toLowerCase();
+  switch (normalized) {
+    case "ai":
+    case "ai_fallback":
+      return "ai_fallback";
+    case "user":
+    case "manual":
+      return "user";
+    case "rule":
+    case "user_rule":
+      return "user_rule";
+    case "catalog":
+    case "chilean_catalog":
+      return "chilean_catalog";
+    default:
+      throw new Error(
+        `Invalid --source "${raw}". Expected one of: ai, user, rule, catalog (or ai_fallback, user_rule, chilean_catalog).`,
+      );
+  }
+}
+
 export async function cmdTx(ctx: CliContext, args: ParsedArgs): Promise<void> {
   const sub = args.positionals[1]?.toLowerCase();
 
@@ -645,7 +667,9 @@ export async function cmdTx(ctx: CliContext, args: ParsedArgs): Promise<void> {
     console.log(
       `  Amount:      ${tx.direction === "credit" ? c.green(`+${fmt(tx.amount, ctx.locale)}`) : c.red(`-${fmt(tx.amount, ctx.locale)}`)}`,
     );
-    console.log(`  Category:    ${tx.categoryKey ?? "uncategorized"}`);
+    console.log(
+      `  Category:    ${tx.categoryKey ?? "uncategorized"}${tx.categorySource ? ` ${c.dim(`(${tx.categorySource})`)}` : ""}`,
+    );
     if (tx.excludedFromBudget) {
       console.log(
         `  Excluded:    ${c.magenta(`Yes${tx.excludeReason ? ` (${tx.excludeReason})` : ""}`)}`,
@@ -762,11 +786,16 @@ export async function cmdTx(ctx: CliContext, args: ParsedArgs): Promise<void> {
   const limitStr = getStringFlag(args.flags, "limit");
   const limit = limitStr ? Number.parseInt(limitStr, 10) : 50;
   const excludedOnly = getBoolFlag(args.flags, "excluded");
+  const sourceFlag = getStringFlag(args.flags, "source");
+  const categorySource = sourceFlag
+    ? parseCategorySourceFlag(sourceFlag)
+    : undefined;
 
   const txs = ctx.db.listTransactions({
     month: monthFlag ? normalizeMonth(monthFlag) : undefined,
     accountId: account?.id,
     categoryKey: getStringFlag(args.flags, "category"),
+    categorySource,
     uncategorizedOnly: getBoolFlag(args.flags, "uncategorized"),
     cardholderCode: getStringFlag(args.flags, "cardholder"),
     merchantQuery: getStringFlag(args.flags, "merchant") ?? args.positionals[1],
@@ -789,11 +818,12 @@ export async function cmdTx(ctx: CliContext, args: ParsedArgs): Promise<void> {
   }
 
   const catMap = ctx.db.getCategoryMap();
+  const sourceSuffix = categorySource ? ` [source: ${categorySource}]` : "";
   console.log(
     renderSection(
       excludedOnly
         ? `Excluded / One-Off Transactions (${txs.length})`
-        : `Transactions (${txs.length})`,
+        : `Transactions${sourceSuffix} (${txs.length})`,
     ),
   );
   const rows = txs.map((tx) => {
@@ -1004,6 +1034,138 @@ export async function cmdAi(
     return;
   }
 
+  if (sub === "review" || sub === "list") {
+    const monthRaw = getStringFlag(args.flags, "month");
+    const month = monthRaw ? normalizeMonth(monthRaw) : undefined;
+    const categoryKey = getStringFlag(args.flags, "category");
+    const limitFlag = getIntFlag(args.flags, "limit");
+    const limit = limitFlag && limitFlag > 0 ? limitFlag : 100;
+
+    const aiTxs = ctx.db.listTransactions({
+      ...(month ? { month } : {}),
+      ...(categoryKey ? { categoryKey } : {}),
+      categorySource: "ai_fallback",
+      includeTransfers: false,
+      includeSynthetic: false,
+    });
+
+    const grouped = new Map<
+      string,
+      {
+        merchant: string;
+        categoryKey: string;
+        txCount: number;
+        totalAmount: number;
+        latestDate: string;
+      }
+    >();
+    for (const tx of aiTxs) {
+      const cat = tx.categoryKey ?? "other";
+      const mapKey = `${tx.normalizedMerchant}\0${cat}`;
+      const existing = grouped.get(mapKey);
+      if (existing) {
+        existing.txCount++;
+        existing.totalAmount += tx.amount;
+        if (tx.occurredOn > existing.latestDate) {
+          existing.latestDate = tx.occurredOn;
+        }
+      } else {
+        grouped.set(mapKey, {
+          merchant: tx.normalizedMerchant,
+          categoryKey: cat,
+          txCount: 1,
+          totalAmount: tx.amount,
+          latestDate: tx.occurredOn,
+        });
+      }
+    }
+
+    const allMerchants = [...grouped.values()].sort(
+      (a, b) => b.totalAmount - a.totalAmount,
+    );
+    const shown = allMerchants.slice(0, limit);
+    const totalAmount = aiTxs.reduce((s, tx) => s + tx.amount, 0);
+
+    if (ctx.json) {
+      console.log(
+        JSON.stringify(
+          {
+            month: month ?? null,
+            category: categoryKey ?? null,
+            totalMerchants: allMerchants.length,
+            totalTransactions: aiTxs.length,
+            totalAmount,
+            merchants: shown,
+          },
+          null,
+          2,
+        ),
+      );
+      return;
+    }
+
+    const scope = [
+      month ? month : null,
+      categoryKey ? `category=${categoryKey}` : null,
+    ]
+      .filter(Boolean)
+      .join(", ");
+    console.log(
+      renderSection(
+        isEs
+          ? `Revisión de Clasificaciones IA${scope ? ` (${scope})` : ""}`
+          : `AI Classification Review${scope ? ` (${scope})` : ""}`,
+      ),
+    );
+
+    if (shown.length === 0) {
+      console.log(
+        c.dim(
+          isEs
+            ? "No se encontraron transacciones clasificadas por IA con esos filtros."
+            : "No AI-classified transactions found matching those filters.",
+        ),
+      );
+      return;
+    }
+
+    const catMap = ctx.db.getCategoryMap();
+    console.log(
+      renderTable(
+        [
+          { header: isEs ? "Comercio" : "Merchant", maxWidth: 42 },
+          { header: isEs ? "Categoría" : "Category", maxWidth: 26 },
+          { header: "Txs", align: "right" },
+          { header: "Total", align: "right" },
+          { header: isEs ? "Última" : "Latest" },
+        ],
+        shown.map((m) => [
+          m.merchant,
+          c.cyan(getCategoryLabel(catMap.get(m.categoryKey), m.categoryKey, ctx.locale)),
+          String(m.txCount),
+          fmt(m.totalAmount, ctx.locale),
+          c.dim(m.latestDate),
+        ]),
+      ),
+    );
+
+    const showingNote =
+      allMerchants.length > shown.length
+        ? ` (showing top ${shown.length} of ${allMerchants.length} — pass --limit ${allMerchants.length} to see all)`
+        : "";
+    console.log(
+      c.dim(
+        `\n  Total: ${allMerchants.length} merchant(s) · ${aiTxs.length} tx · ${fmt(totalAmount, ctx.locale)}${showingNote}`,
+      ),
+    );
+    console.log(
+      c.dim(
+        `  Fix any entry: \`tranki rules add "<MERCHANT>" <category>\` + \`tranki categorize --auto --all\` · or inspect individual txs: \`tranki tx --source ai\``,
+      ),
+    );
+    return;
+  }
+
   if (sub === "clear" || sub === "remove" || sub === "logout") {
     const configPath = resolveAiConfigPath();
     const removed = clearAiConfig(configPath);
@@ -1020,7 +1182,7 @@ export async function cmdAi(
   }
 
   throw new Error(
-    `Unknown ai subcommand "${sub}". Use: setup, status, clear`,
+    `Unknown ai subcommand "${sub}". Use: setup, status, review, clear`,
   );
 }
 
@@ -1386,10 +1548,56 @@ export async function cmdCategorize(
     console.log(
       `  Token Usage:            ${result.usage.inputTokens} input · ${result.usage.outputTokens} output · ${result.usage.totalTokens} total`,
     );
+
+    const classifiedEntries = Object.entries(result.classifications)
+      .map(([merchant, catKey]) => {
+        const info = grouped.get(merchant);
+        return {
+          merchant,
+          catKey,
+          count: info?.count ?? 0,
+          total: info?.total ?? 0,
+        };
+      })
+      .sort((a, b) => b.total - a.total);
+
+    if (classifiedEntries.length > 0) {
+      const catMap = ctx.db.getCategoryMap();
+      console.log(
+        renderSection(
+          ctx.locale === "es"
+            ? `Clasificaciones Aplicadas (${classifiedEntries.length})`
+            : `Applied AI Classifications (${classifiedEntries.length})`,
+        ),
+      );
+      console.log(
+        renderTable(
+          [
+            { header: ctx.locale === "es" ? "Comercio" : "Merchant", maxWidth: 42 },
+            { header: ctx.locale === "es" ? "Categoría" : "Category", maxWidth: 26 },
+            { header: "Txs", align: "right" },
+            { header: "Total", align: "right" },
+          ],
+          classifiedEntries.map((e) => [
+            e.merchant,
+            c.cyan(getCategoryLabel(catMap.get(e.catKey), e.catKey, ctx.locale)),
+            String(e.count),
+            fmt(e.total, ctx.locale),
+          ]),
+        ),
+      );
+    }
+
     if (remainingMerchantsAfter > 0) {
       console.log(
         c.dim(
-          `\n  Tip: Run \`tranki categorize --ai\` again (or increase --max-requests / --limit, default=${DEFAULT_AI_LIMITS.maxRequests} req / ${DEFAULT_AI_LIMITS.maxMerchants} merchants) to classify remaining merchants.`,
+          `\n  Tip: Run \`tranki categorize --ai\` again (or increase --max-requests / --limit, default=${DEFAULT_AI_LIMITS.maxRequests} req / ${DEFAULT_AI_LIMITS.maxMerchants} merchants) · Review anytime with \`tranki ai review\`.`,
+        ),
+      );
+    } else if (classifiedEntries.length > 0) {
+      console.log(
+        c.dim(
+          `\n  Review anytime with \`tranki ai review\` or \`tranki tx --source ai\`.`,
         ),
       );
     }

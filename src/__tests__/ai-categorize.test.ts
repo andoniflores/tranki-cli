@@ -675,7 +675,78 @@ describe("CLI integration: tranki ai & tranki categorize --ai", () => {
       expect(ferreteria?.categoryKey).toBeNull();
       verifyDb.close();
 
-      // 4) tranki ai clear removes saved file
+      // 4) tranki ai review lists AI-classified merchants grouped by total CLP
+      logs.length = 0;
+      expect(
+        await runCli(["ai", "review", "--month", "2026-11", "--db", dbPath, "--json"]),
+      ).toBe(0);
+      const reviewJson = JSON.parse(logs.join("\n")) as {
+        totalMerchants: number;
+        totalTransactions: number;
+        merchants: Array<{ merchant: string; categoryKey: string; txCount: number; totalAmount: number }>;
+      };
+      expect(reviewJson.totalMerchants).toBe(1);
+      expect(reviewJson.totalTransactions).toBe(1);
+      expect(reviewJson.merchants[0]).toMatchObject({
+        merchant: "PANADERIA DON PEPE",
+        categoryKey: "groceries",
+        txCount: 1,
+        totalAmount: 25_000,
+      });
+
+      // 5) tranki tx --source ai filters strictly to ai_fallback transactions
+      logs.length = 0;
+      expect(
+        await runCli(["tx", "--source", "ai", "--db", dbPath, "--json"]),
+      ).toBe(0);
+      const aiOnlyTxs = JSON.parse(logs.join("\n")) as Array<{
+        normalizedMerchant: string;
+        categorySource: string;
+      }>;
+      expect(aiOnlyTxs).toHaveLength(1);
+      expect(aiOnlyTxs[0]).toMatchObject({
+        normalizedMerchant: "PANADERIA DON PEPE",
+        categorySource: "ai_fallback",
+      });
+
+      // 6) Non-JSON `tranki categorize --ai` prints applied Merchant → Category table
+      vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [{ text: JSON.stringify({ "FERRETERIA EL CLAVO": "shopping" }) }],
+                },
+              },
+            ],
+            usageMetadata: { promptTokenCount: 40, candidatesTokenCount: 10, totalTokenCount: 50 },
+          }),
+          { status: 200 },
+        ),
+      );
+      logs.length = 0;
+      expect(
+        await runCli([
+          "categorize",
+          "--ai",
+          "--month",
+          "2026-11",
+          "--min-amount",
+          "10k",
+          "--limit",
+          "10",
+          "--db",
+          dbPath,
+          "--en",
+        ]),
+      ).toBe(0);
+      const humanOutput = logs.join("\n");
+      expect(humanOutput).toContain("Applied AI Classifications (1)");
+      expect(humanOutput).toContain("FERRETERIA EL CLAVO");
+      expect(humanOutput).toContain("tranki ai review");
+
+      // 7) tranki ai clear removes saved file
       logs.length = 0;
       expect(await runCli(["ai", "clear", "--db", dbPath, "--json"])).toBe(0);
       expect(JSON.parse(logs.join("\n"))).toMatchObject({ removed: true });

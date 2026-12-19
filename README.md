@@ -93,7 +93,9 @@ Pull all historical and new Banco Falabella PDF statements directly from Gmail (
    # Optional LLM batch classification for remaining unknowns (encrypted key + safe limits):
    tranki ai setup          # Saves provider/model/API key encrypted (AES-256-GCM, 0600) in ~/.tranki/ai-config.json
    tranki ai status         # Inspect configured provider, model, key source (never prints key)
+   tranki ai review         # Review all AI-classified merchants (--month YYYY-MM, --category <key>)
    tranki ai clear          # Remove saved AI config
+   tranki tx --source ai    # List individual transactions classified by AI (supports ai|user|rule|catalog)
    tranki categorize --ai --dry-run
    tranki categorize --ai --month 2026-11 --min-amount 10k --limit 60 --batch-size 50 --max-requests 1 --max-tokens 2048 --delay 1000 --timeout 30000
    # Or override provider/model/key via env or flags (default Google model: gemini-3.5-flash-lite):
